@@ -14,6 +14,7 @@ use crate::capsule;
 #[derive(Debug, Parser)]
 #[command(
     name = "auto-server",
+    version,
     about = "SOCKS + HTTP CONNECT auto-detect proxy server"
 )]
 pub struct Cli {

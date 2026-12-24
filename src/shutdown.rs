@@ -91,6 +91,12 @@ impl Shutdown {
         });
     }
 
+    /// Returns `true` if `trigger` has already fired.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_triggered(&self) -> bool {
+        *self.inner.flag.borrow()
+    }
+
     /// Resolves once `trigger` has fired (also immediately if it already has).
     pub async fn wait(&self) {
         let mut rx = self.inner.flag.subscribe();

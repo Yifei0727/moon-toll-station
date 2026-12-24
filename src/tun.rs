@@ -380,6 +380,11 @@ impl IpPool {
         })
     }
 
+    /// The configured CIDR network for this address pool.
+    pub(crate) fn cidr(&self) -> IpNet {
+        self.net
+    }
+
     /// Allocate `(proxy, client, prefix)` for one session, advancing the cursor.
     pub(crate) fn allocate(&mut self) -> anyhow::Result<(IpAddr, IpAddr, u8)> {
         match self.net {

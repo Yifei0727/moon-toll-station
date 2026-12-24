@@ -47,8 +47,10 @@ use std::{
     time::Duration,
 };
 // Only used by the Linux-only CONNECT-IP helpers below.
+#[cfg(any(target_os = "linux", test))]
+use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 // Only needed for the CONNECT-IP address pool (Linux-only data plane).
 #[cfg(target_os = "linux")]
 use std::sync::Mutex as StdMutex;
@@ -83,6 +85,11 @@ use tracing::{debug, info, warn};
 
 use crate::capsule;
 use crate::config::AppConfig;
+use crate::gateway::AllowedGateways;
+#[cfg(any(target_os = "linux", test))]
+use crate::gateway;
+#[cfg(target_os = "linux")]
+use crate::gateway::{GatewayResolveError, LinuxGatewayManager, LinuxGatewayOps};
 use crate::shutdown::Shutdown;
 // CONNECT-IP (tun/NAT) is Linux-only; see `lib.rs`.
 #[cfg(target_os = "linux")]
@@ -377,14 +384,29 @@ impl MasqueServer {
         // A single resolver is shared (cheaply cloneable) across all tunnels.
         let resolver = Resolver::new(self.config.dns_server)?;
 
+        // Parse and validate `--allowed-gateways` once at startup (fail-fast).
+        let allowed_gateways = Arc::new(self.config.parsed_allowed_gateways()?);
+        if !allowed_gateways.is_empty() {
+            info!(
+                allowed_gateways = ?allowed_gateways.cidrs(),
+                "CONNECT-IP per-session gateway forwarding enabled"
+            );
+        }
+
         // One CONNECT-IP address pool, shared across all sessions/connections so
         // allocations never collide. Validate it now (cheap) so a bad `--ip-pool`
         // fails fast at startup rather than on the first tunnel. Linux-only:
         // CONNECT-IP's tun/NAT data plane does not exist elsewhere.
         #[cfg(target_os = "linux")]
-        let ip_pool = Arc::new(StdMutex::new(IpPool::new(&self.config.ip_pool)?));
+        let (ip_pool, ip_pool_cidr, gateway_mgr) = {
+            let pool_obj = IpPool::new(&self.config.ip_pool)?;
+            let pool_cidr = pool_obj.cidr();
+            let pool = Arc::new(StdMutex::new(pool_obj));
+            let mgr = Arc::new(LinuxGatewayManager::new(pool_cidr, LinuxGatewayOps));
+            (pool, pool_cidr, mgr)
+        };
         #[cfg(not(target_os = "linux"))]
-        let ip_pool = ();
+        let (ip_pool, ip_pool_cidr, gateway_mgr) = ((), (), ());
 
         // CONNECT-IP DNS/NAT64 signalling capsules
         // (draft-ietf-masque-connect-ip-dns-06), encoded once here because they
@@ -426,10 +448,22 @@ impl MasqueServer {
             let config = self.config.clone();
             let ip_pool = ip_pool.clone();
             let ip_capsules = ip_capsules.clone();
+            let allowed_gateways = allowed_gateways.clone();
+            let gateway_mgr = gateway_mgr.clone();
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
                 if let Err(e) = handle_connection(
-                    h3_conn, peer, quinn_conn, resolver, config, ip_pool, ip_capsules, shutdown,
+                    h3_conn,
+                    peer,
+                    quinn_conn,
+                    resolver,
+                    config,
+                    ip_pool,
+                    ip_pool_cidr,
+                    ip_capsules,
+                    allowed_gateways,
+                    gateway_mgr,
+                    shutdown,
                 )
                 .await
                 {
@@ -454,8 +488,14 @@ async fn handle_connection(
     // CONNECT-IP address pool; unused off-Linux (connect-ip is answered 501).
     #[cfg(target_os = "linux")] pool: Arc<StdMutex<IpPool>>,
     #[cfg(not(target_os = "linux"))] _pool: (),
+    #[cfg(target_os = "linux")] ip_pool_cidr: ipnet::IpNet,
+    #[cfg(not(target_os = "linux"))] _ip_pool_cidr: (),
     #[cfg(target_os = "linux")] ip_capsules: Arc<capsule::ConnectIpCapsules>,
     #[cfg(not(target_os = "linux"))] _ip_capsules: Arc<capsule::ConnectIpCapsules>,
+    #[cfg(target_os = "linux")] allowed_gateways: Arc<AllowedGateways>,
+    #[cfg(not(target_os = "linux"))] _allowed_gateways: Arc<AllowedGateways>,
+    #[cfg(target_os = "linux")] gateway_mgr: Arc<LinuxGatewayManager>,
+    #[cfg(not(target_os = "linux"))] _gateway_mgr: (),
     // Shutdown trigger; only the Linux CONNECT-IP data plane consumes it
     // (its tun/NAT teardown must run before process exit).
     #[cfg(target_os = "linux")] shutdown: Shutdown,
@@ -579,6 +619,8 @@ async fn handle_connection(
                 let routes = routes.clone();
                 let pool = pool.clone();
                 let ip_capsules = ip_capsules.clone();
+                let allowed_gateways = allowed_gateways.clone();
+                let gateway_mgr = gateway_mgr.clone();
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_ip_stream(
@@ -591,7 +633,10 @@ async fn handle_connection(
                         stream_id,
                         quinn_conn,
                         pool,
+                        ip_pool_cidr,
                         ip_capsules,
+                        allowed_gateways,
+                        gateway_mgr,
                         shutdown,
                     )
                     .await
@@ -841,10 +886,13 @@ async fn handle_ip_stream<S>(
     stream_id: StreamId,
     quinn_conn: QuinnConnection,
     pool: Arc<StdMutex<IpPool>>,
+    ip_pool_cidr: ipnet::IpNet,
     // Pre-encoded `DNS_ASSIGN` / `PREF64` capsules from `--ip-dns*` /
     // `--ip-nat64-prefix`; empty when unconfigured, and then nothing beyond
     // RFC 9484's own capsules is sent.
     ip_capsules: Arc<capsule::ConnectIpCapsules>,
+    allowed_gateways: Arc<AllowedGateways>,
+    gateway_mgr: Arc<LinuxGatewayManager>,
     shutdown: Shutdown,
 ) -> anyhow::Result<()>
 where
@@ -855,18 +903,61 @@ where
     <S as quic::BidiStream<Bytes>>::RecvStream: Send + 'static,
 {
     // Register this session as live for the shutdown drain. Declared FIRST so
-    // it drops LAST (locals drop in reverse order): the `TunDevice`'s `Drop`
-    // (the real host cleanup) runs before the session is counted as finished.
+    // it drops LAST (locals drop in reverse order): the gateway guard and
+    // `TunDevice`'s `Drop` (the real host cleanup) run before the session is
+    // counted as finished.
     // (`_`-prefixed name: exempt from the unused warning but still owned —
     // a bare `let _ =` would drop the guard immediately.)
     let _session_guard = shutdown.register_session();
 
-    let token = config.auth_token.as_deref();
-
-    if let Err(status) = validate_connect_ip(&req, token) {
-        send_status(&mut req_stream, status).await?;
+    if shutdown.is_triggered() {
+        send_status(&mut req_stream, StatusCode::SERVICE_UNAVAILABLE).await?;
         return Ok(());
     }
+
+    let token = config.auth_token.as_deref();
+
+    let requested_gateway = match validate_connect_ip_with_gateway(
+        &req,
+        token,
+        &allowed_gateways,
+        ip_pool_cidr,
+    ) {
+        Ok(gw) => gw,
+        Err(status) => {
+            if status == StatusCode::FORBIDDEN {
+                warn!(
+                    peer = %peer,
+                    gateway = ?req.headers().get(gateway::GATEWAY_HEADER),
+                    query = ?req.uri().query(),
+                    "rejecting CONNECT-IP request with disallowed gateway -> 403"
+                );
+            }
+            send_status(&mut req_stream, status).await?;
+            return Ok(());
+        }
+    };
+
+    // Resolve and validate the requested gateway BEFORE allocating a pool IP or
+    // creating a `tun` interface so rejected/unreachable gateways leave zero
+    // host side effects.
+    let resolved_gateway = if let Some(gw) = requested_gateway {
+        match gateway_mgr.resolve_and_validate(gw) {
+            Ok(route) => Some(route),
+            Err(GatewayResolveError::Forbidden(reason)) => {
+                warn!(peer = %peer, gateway = %gw, reason = %reason, "rejecting CONNECT-IP gateway -> 403");
+                send_status(&mut req_stream, StatusCode::FORBIDDEN).await?;
+                return Ok(());
+            }
+            Err(GatewayResolveError::Unreachable(reason)) => {
+                warn!(peer = %peer, gateway = %gw, reason = %reason, "CONNECT-IP gateway unreachable -> 502");
+                send_status(&mut req_stream, StatusCode::BAD_GATEWAY).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     // Allocate this session's (proxy, client, prefix) from the shared pool.
     // Compute the allocation first and drop the std MutexGuard before any await
@@ -900,14 +991,56 @@ where
             anyhow::bail!("tun setup failed: {e}");
         }
     };
-    info!(
-        peer = %peer,
-        tun = %tun.name(),
-        proxy = %proxy_addr,
-        client = %client_addr,
-        prefix,
-        "CONNECT-IP tunnel established"
-    );
+
+    // If a per-session next-hop gateway was requested, attach policy routing,
+    // FORWARD rules, NAT MASQUERADE, and RPF adjustments. Declared AFTER `tun`
+    // so `_gateway_guard` drops BEFORE `tun`, and BOTH drop before `_session_guard`.
+    let _gateway_guard = if let Some(ref route) = resolved_gateway {
+        let IpAddr::V4(client_v4) = client_addr else {
+            send_status(&mut req_stream, StatusCode::BAD_REQUEST).await?;
+            anyhow::bail!("CONNECT-IP gateway forwarding requires an IPv4 client address");
+        };
+        match gateway_mgr.attach_session(route, client_v4, tun.name()) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                warn!(
+                    peer = %peer,
+                    tun = %tun.name(),
+                    client = %client_addr,
+                    gateway = %route.gateway,
+                    error = %e,
+                    "failed to configure per-session gateway routing"
+                );
+                send_status(&mut req_stream, StatusCode::INTERNAL_SERVER_ERROR).await?;
+                anyhow::bail!("gateway setup failed: {e}");
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref guard) = _gateway_guard {
+        info!(
+            peer = %peer,
+            tun = %tun.name(),
+            proxy = %proxy_addr,
+            client = %client_addr,
+            prefix,
+            gateway = %guard.gateway(),
+            out_dev = %guard.out_dev(),
+            table_id = guard.table_id(),
+            "CONNECT-IP tunnel established with next-hop gateway"
+        );
+    } else {
+        info!(
+            peer = %peer,
+            tun = %tun.name(),
+            proxy = %proxy_addr,
+            client = %client_addr,
+            prefix,
+            "CONNECT-IP tunnel established"
+        );
+    }
 
     // 200 + Capsule-Protocol: ?1, empty body. Keep the control stream OPEN.
     let resp = Response::builder()
@@ -1253,6 +1386,21 @@ fn validate_connect_ip(req: &Request<()>, token: Option<&str>) -> Result<(), Sta
         return Err(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
     }
     Ok(())
+}
+
+/// Validate a `CONNECT-IP` request including optional per-session next-hop
+/// gateway selection (`x-masque-gateway` header or `?gateway=` query param).
+/// Auth is always validated BEFORE gateway rules so unauthenticated callers
+/// receive `407` and cannot probe `--allowed-gateways`.
+#[cfg(any(target_os = "linux", test))]
+fn validate_connect_ip_with_gateway(
+    req: &Request<()>,
+    token: Option<&str>,
+    allowed_gateways: &AllowedGateways,
+    ip_pool: ipnet::IpNet,
+) -> Result<Option<Ipv4Addr>, StatusCode> {
+    validate_connect_ip(req, token)?;
+    gateway::validate_requested_gateway(req, allowed_gateways, ip_pool)
 }
 
 /// Validate a **plain TCP** CONNECT (RFC 9114 §4.4 — an extended CONNECT with no
@@ -1616,8 +1764,9 @@ async fn load_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
 mod tests {
     use super::{
         apply_max_mtu, check_proxy_auth, is_connect_ip_path, parse_target, validate_connect_ip,
-        validate_tcp_connect, validate_connect_udp,
+        validate_connect_ip_with_gateway, validate_connect_udp, validate_tcp_connect,
     };
+    use crate::gateway::{AllowedGateways, GATEWAY_HEADER};
     use base64::Engine;
     use crate::server::{Host, parse_authority};
     use h3::ext::Protocol;
@@ -2002,6 +2151,79 @@ mod tests {
         assert_eq!(
             validate_connect_ip(&udp_on_ip, Some(token)).unwrap_err(),
             http::StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn validate_connect_ip_with_gateway_checks_auth_allowlist_and_query() {
+        let token = "s3cr3t";
+        let uri = format!("{PROXY}/.well-known/masque/ip/");
+        let pool: ipnet::IpNet = "10.240.0.0/16".parse().unwrap();
+        let allowed = AllowedGateways::from_raw(&["10.200.0.0/24".into()]).unwrap();
+        let empty = AllowedGateways::default();
+
+        // No gateway requested -> Ok(None) even when allowlist is empty.
+        let plain = connect_ip_request(&uri, true, Some("Bearer s3cr3t"));
+        assert_eq!(
+            validate_connect_ip_with_gateway(&plain, Some(token), &empty, pool),
+            Ok(None)
+        );
+
+        // Header gateway in allowlist -> Ok(Some(ip)).
+        let mut with_hdr = connect_ip_request(&uri, true, Some("Bearer s3cr3t"));
+        with_hdr
+            .headers_mut()
+            .insert(GATEWAY_HEADER, HeaderValue::from_static("10.200.0.10"));
+        assert_eq!(
+            validate_connect_ip_with_gateway(&with_hdr, Some(token), &allowed, pool),
+            Ok(Some(std::net::Ipv4Addr::new(10, 200, 0, 10)))
+        );
+
+        // Query param gateway on :path -> Ok(Some(ip)).
+        let with_query = connect_ip_request(
+            &format!("{PROXY}/.well-known/masque/ip/?gateway=10.200.0.13"),
+            true,
+            Some("Bearer s3cr3t"),
+        );
+        assert_eq!(
+            validate_connect_ip_with_gateway(&with_query, Some(token), &allowed, pool),
+            Ok(Some(std::net::Ipv4Addr::new(10, 200, 0, 13)))
+        );
+
+        // Disallowed gateway -> 403 Forbidden.
+        let mut disallowed = connect_ip_request(&uri, true, Some("Bearer s3cr3t"));
+        disallowed
+            .headers_mut()
+            .insert(GATEWAY_HEADER, HeaderValue::from_static("192.168.1.1"));
+        assert_eq!(
+            validate_connect_ip_with_gateway(&disallowed, Some(token), &allowed, pool),
+            Err(http::StatusCode::FORBIDDEN)
+        );
+
+        // Empty allowlist (disabled) -> 403 Forbidden.
+        assert_eq!(
+            validate_connect_ip_with_gateway(&with_hdr, Some(token), &empty, pool),
+            Err(http::StatusCode::FORBIDDEN)
+        );
+
+        // Unauthenticated request with disallowed gateway -> 407 first (no allowlist oracle).
+        let mut unauth = connect_ip_request(&uri, true, None);
+        unauth
+            .headers_mut()
+            .insert(GATEWAY_HEADER, HeaderValue::from_static("192.168.1.1"));
+        assert_eq!(
+            validate_connect_ip_with_gateway(&unauth, Some(token), &allowed, pool),
+            Err(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        );
+
+        // Invalid/loopback gateway -> 400 Bad Request.
+        let mut loopback = connect_ip_request(&uri, true, Some("Bearer s3cr3t"));
+        loopback
+            .headers_mut()
+            .insert(GATEWAY_HEADER, HeaderValue::from_static("127.0.0.1"));
+        assert_eq!(
+            validate_connect_ip_with_gateway(&loopback, Some(token), &allowed, pool),
+            Err(http::StatusCode::BAD_REQUEST)
         );
     }
 

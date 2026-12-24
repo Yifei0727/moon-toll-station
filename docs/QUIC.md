@@ -597,6 +597,32 @@ The `--ip-dns` nameservers advertise unencrypted DNS only: the Authentication Do
 and no SVCB Service Parameters are included, which is what §3.2 mandates for port-53 resolvers.
 Encrypted DNS transports (DoH/DoQ/DoT via `alpn`/`dohpath`) are deliberately not configurable today.
 
+### Per-session next-hop gateway forwarding (`--allowed-gateways`)
+
+A `CONNECT-IP` client can optionally steer its session's egress traffic through a specific
+directly reachable (on-link) IPv4 next-hop gateway on the server by sending the HTTP header
+`x-masque-gateway: <ipv4>` (or the `?gateway=<ipv4>` query parameter on `:path` when the header
+is absent) on the Extended `CONNECT` request.
+
+Gateway selection is **disabled by default** (fail-closed): unless the operator explicitly passes
+one or more IPv4 CIDRs via `--allowed-gateways <CIDR[,CIDR...]>` (repeatable and/or
+comma-separated), any request that specifies a gateway is rejected with `403 Forbidden`.
+
+When enabled, the server validates that the requested gateway:
+1. Parses as a valid unicast IPv4 address (rejecting loopback, unspecified/`0.0.0.0/8`, multicast,
+   broadcast, and reserved `240.0.0.0/4` with `400 Bad Request`).
+2. Matches at least one `--allowed-gateways` CIDR (`403 Forbidden` otherwise).
+3. Does not lie inside `--ip-pool`, is not a local address of the server, and does not resolve to
+   `lo` or a managed `auto*` tun interface (`403 Forbidden` otherwise), and is directly reachable
+   on-link on the outgoing interface (`502 Bad Gateway` otherwise).
+
+For accepted gateway sessions on Linux, the server maintains a ref-counted policy routing table
+(`2100..=2999`) per gateway (`<gateway>/32 dev <out_dev> scope link` and
+`default via <gateway> dev <out_dev> onlink`), installs a per-session
+`ip rule add pref 1010 from <client_ip>/32 lookup <tid>`, ensures `MASQUERADE` NAT and `FORWARD`
+rules plus Loose RPF (`rp_filter`), and cleans up all rules/tables/RPF changes automatically on
+session close and graceful shutdown.
+
 ## Verification
 
 ```

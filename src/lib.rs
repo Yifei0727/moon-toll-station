@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod capsule;
 pub mod config;
+pub mod gateway;
 pub mod logging;
 pub mod masque;
 pub mod server;

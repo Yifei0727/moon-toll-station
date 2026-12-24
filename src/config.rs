@@ -199,6 +199,13 @@ pub struct AppConfig {
 
     #[arg(
         long,
+        value_name = "CIDR[,CIDR...]",
+        help = "Allowed IPv4 CIDR ranges for client-selected CONNECT-IP next-hop gateways (via `x-masque-gateway` header or `?gateway=` query parameter). Repeatable and/or comma-separated (e.g. `--allowed-gateways 10.200.0.0/24`). Default empty: gateway selection is disabled and requests specifying a gateway are rejected with 403 Forbidden."
+    )]
+    pub allowed_gateways: Vec<String>,
+
+    #[arg(
+        long,
         value_name = "BYTES",
         help = "Cap QUIC datagram size when the path has a smaller MTU (avoids blackholed/fragmented handshakes). Applies to the HTTP/3 (QUIC) listener's transport config: the advertised max UDP payload size, the initial MTU and MTU discovery's upper bound are all clamped to this. Must be >= 1200 (the QUIC minimum)."
     )]
@@ -314,7 +321,14 @@ impl AppConfig {
                  smaller values cannot carry the initial handshake packets"
             );
         }
+        let _ = self.parsed_allowed_gateways()?;
         Ok(())
+    }
+
+    /// Parse `--allowed-gateways` into a validated IPv4 CIDR allowlist.
+    /// Empty means per-session gateway selection is disabled.
+    pub fn parsed_allowed_gateways(&self) -> anyhow::Result<crate::gateway::AllowedGateways> {
+        crate::gateway::AllowedGateways::from_raw(&self.allowed_gateways)
     }
 
     /// True when any CONNECT-IP DNS or NAT64 option was configured, i.e. the
@@ -896,5 +910,37 @@ mod tests {
         .validate()
         .expect_err("RFC 6890 IP against letsencrypt.org must fail");
         assert!(private_le.to_string().contains("RFC 6890"));
+    }
+
+    #[test]
+    fn allowed_gateways_cli_parsing_and_validation() {
+        let default_cfg = config_from(H3_ARGS);
+        assert!(default_cfg.parsed_allowed_gateways().unwrap().is_empty());
+
+        let mut repeated = H3_ARGS.to_vec();
+        repeated.extend_from_slice(&[
+            "--allowed-gateways",
+            "10.200.0.0/24",
+            "--allowed-gateways",
+            "172.16.0.0/24",
+        ]);
+        let mut comma = H3_ARGS.to_vec();
+        comma.extend_from_slice(&["--allowed-gateways", "10.200.0.0/24,172.16.0.0/24"]);
+
+        let cfg_r = config_from(&repeated);
+        let cfg_c = config_from(&comma);
+        cfg_r.validate().expect("repeated CIDRs valid");
+        cfg_c.validate().expect("comma-separated CIDRs valid");
+        assert_eq!(
+            cfg_r.parsed_allowed_gateways().unwrap(),
+            cfg_c.parsed_allowed_gateways().unwrap()
+        );
+
+        let mut bad = H3_ARGS.to_vec();
+        bad.extend_from_slice(&["--allowed-gateways", "10.200.0.10"]);
+        let err = config_from(&bad)
+            .validate()
+            .expect_err("bare IP without CIDR prefix must be rejected");
+        assert!(err.to_string().contains("--allowed-gateways"), "got: {err}");
     }
 }

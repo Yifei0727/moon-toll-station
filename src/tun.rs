@@ -204,64 +204,85 @@ impl TunDevice {
 
     /// Read one IP packet from the tun device.
     pub(crate) async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let afd = self.afd.clone();
-        poll_fn(|cx| {
-            let mut ready = match afd.poll_read_ready(cx) {
-                Poll::Ready(Ok(g)) => g,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-            match ready.try_io(|permit| {
-                let fd = permit.get_ref().as_raw_fd();
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                // `try_io` returns `Ok(inner)` on a completed syscall, or `Err`
-                // if the fd would block (the guard's readiness is cleared on
-                // drop, so the next poll waits again).
-                Ok(res) => Poll::Ready(res),
-                Err(_would_block) => Poll::Pending,
-            }
-        })
-        .await
+        async_fd_read(&self.afd, buf).await
     }
 
     /// Write one IP packet to the tun device.
     pub(crate) async fn write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
-        let afd = self.afd.clone();
-        poll_fn(|cx| {
-            let mut ready = match afd.poll_write_ready(cx) {
-                Poll::Ready(Ok(g)) => g,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
-            match ready.try_io(|permit| {
-                let fd = permit.get_ref().as_raw_fd();
+        async_fd_write(&self.afd, pkt).await
+    }
+}
+
+/// Read one packet from a non-blocking `AsyncFd`, retrying on `EINTR` and
+/// looping after `WouldBlock` so `poll_read_ready(cx)` is always re-invoked to
+/// register the task waker before returning `Poll::Pending`.
+async fn async_fd_read(afd: &Arc<AsyncFd<TunFd>>, buf: &mut [u8]) -> io::Result<usize> {
+    poll_fn(|cx| loop {
+        let mut ready = match afd.poll_read_ready(cx) {
+            Poll::Ready(Ok(g)) => g,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        };
+        match ready.try_io(|permit| {
+            let fd = permit.get_ref().as_raw_fd();
+            loop {
+                let n = unsafe {
+                    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(n as usize);
+            }
+        }) {
+            Ok(res) => return Poll::Ready(res),
+            // `try_io` cleared readiness on `WouldBlock` without registering a
+            // waker; loop back so `poll_read_ready(cx)` registers `cx.waker()`
+            // before parking.
+            Err(_would_block) => continue,
+        }
+    })
+    .await
+}
+
+/// Write one packet to a non-blocking `AsyncFd`, retrying on `EINTR` and
+/// looping after `WouldBlock` so `poll_write_ready(cx)` is always re-invoked
+/// to register the task waker before returning `Poll::Pending`.
+async fn async_fd_write(afd: &Arc<AsyncFd<TunFd>>, pkt: &[u8]) -> io::Result<usize> {
+    poll_fn(|cx| loop {
+        let mut ready = match afd.poll_write_ready(cx) {
+            Poll::Ready(Ok(g)) => g,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        };
+        match ready.try_io(|permit| {
+            let fd = permit.get_ref().as_raw_fd();
+            loop {
                 let n = unsafe {
                     libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len())
                 };
                 if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 }
-            }) {
-                Ok(res) => Poll::Ready(res),
-                Err(_would_block) => Poll::Pending,
+                return Ok(n as usize);
             }
-        })
-        .await
-    }
+        }) {
+            Ok(res) => return Poll::Ready(res),
+            // `try_io` cleared readiness on `WouldBlock` without registering a
+            // waker; loop back so `poll_write_ready(cx)` registers `cx.waker()`
+            // before parking.
+            Err(_would_block) => continue,
+        }
+    })
+    .await
 }
 
 impl Drop for TunDevice {
@@ -463,6 +484,56 @@ mod tests {
     fn cstr_to_string_handles_null_termination() {
         let buf = &b"tun3\0rest"[..];
         assert_eq!(cstr_to_string(buf), "tun3");
+    }
+
+    /// Regression test for the edge-triggered `AsyncFd` lost-wakeup bug:
+    /// after reading packet 1, `AsyncFd` still reports stale read readiness on
+    /// the next poll; `read` returns `EAGAIN`, clearing readiness. `async_fd_read`
+    /// MUST loop back to call `poll_read_ready(cx)` so the waker is registered
+    /// and packet 2 wakes the task instead of stalling forever.
+    #[tokio::test]
+    async fn async_fd_read_does_not_lose_wakeup_after_eagain() {
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "socketpair failed: {}", io::Error::last_os_error());
+        let reader = Arc::new(AsyncFd::new(TunFd(fds[0])).expect("AsyncFd reader"));
+        let writer = Arc::new(AsyncFd::new(TunFd(fds[1])).expect("AsyncFd writer"));
+
+        // Packet 1 arrives immediately and is drained; readiness bit remains set.
+        assert_eq!(async_fd_write(&writer, b"pkt-1").await.unwrap(), 5);
+        let mut buf = [0u8; 64];
+        let n1 = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            async_fd_read(&reader, &mut buf),
+        )
+        .await
+        .expect("pkt-1 should not time out")
+        .unwrap();
+        assert_eq!(&buf[..n1], b"pkt-1");
+
+        // Packet 2 arrives after a short delay while the reader hits EAGAIN on
+        // stale readiness and parks.
+        let writer_bg = writer.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = async_fd_write(&writer_bg, b"pkt-2").await;
+        });
+
+        let n2 = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            async_fd_read(&reader, &mut buf),
+        )
+        .await
+        .expect("pkt-2 must wake up after EAGAIN (no lost wakeup)")
+        .unwrap();
+        assert_eq!(&buf[..n2], b"pkt-2");
     }
 
     /// Real tun + routing + NAT integration. Requires root and the `ip` /

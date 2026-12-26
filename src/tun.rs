@@ -95,7 +95,7 @@ pub(crate) struct TunDevice {
 }
 
 impl TunDevice {
-    /// The kernel-assigned interface name (e.g. `tun0`).
+    /// The kernel-assigned interface name (e.g. `masque0`).
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -557,9 +557,19 @@ mod tests {
         let mut pool = IpPool::new("198.18.255.0/30").unwrap();
         let (proxy, client, prefix) = pool.allocate().unwrap();
 
-        let dev = TunDevice::create("auto%d", proxy, client, prefix, Some(1400))
-            .expect("create tun (root)");
+        let dev = TunDevice::create(
+            crate::config::DEFAULT_TUN_NAME,
+            proxy,
+            client,
+            prefix,
+            Some(1400),
+        )
+        .expect("create tun (root)");
         let name = dev.name.clone();
+        assert!(
+            name.starts_with("masque"),
+            "default tun name should start with 'masque', got {name}"
+        );
 
         // The interface must now exist.
         assert!(interface_exists(&name), "tun {name} should exist after create");

@@ -521,10 +521,11 @@ or other tunnels.
 `TunDevice` owns every side effect it creates behind a `Drop` impl: on tunnel close (control stream
 finished, connection dropped, or the task panicking) it deletes the tun interface, removes its
 `iptables`/`ip route` rules, and releases its hold on the forwarded-flag refcount. Interface names
-use the kernel's `auto%d` auto-naming template so concurrent tunnels never collide. On SIGTERM or
-SIGINT (Ctrl-C) the server stops accepting and waits (bounded) for live CONNECT-IP sessions to run
-this teardown before exiting; **SIGKILL cannot be handled** and will leave the interface and rules
-behind.
+default to the kernel's `masque%d` auto-naming template (`masque0`, `masque1`, ...) so concurrent
+tunnels never collide and are immediately distinguishable alongside `wg*` / `zt*` (customizable via
+`--tun-name`). On SIGTERM or SIGINT (Ctrl-C) the server stops accepting and waits (bounded) for live
+CONNECT-IP sessions to run this teardown before exiting; **SIGKILL cannot be handled** and will
+leave the interface and rules behind.
 
 ### Data plane
 
@@ -534,13 +535,38 @@ After setup, `handle_ip_stream` loops:
   non-zero Context ID is dropped silently (RFC 9484 §4.2), Context ID 0 is followed by the raw IP
   packet, which is written to the tun device; the kernel routes/NATs it to the real egress
   interface.
-- **Downlink (Internet → client):** every packet read from the tun device is sent as an HTTP/3
-  DATAGRAM consisting of `0x00` (Context ID 0) + the raw packet (pre-checked against
-  `max_datagram_size()`; oversized packets are dropped, never fatal).
+- **Downlink (Internet → client):** every packet read from the tun device is first validated against
+  the session's assigned IPv4/IPv6 client address — packets whose outer `dst_ip` does not match
+  `assigned_ip` (such as kernel IPv6 Router Solicitations, multicast/IGMP noise, or probes from
+  co-hosted daemons) or that are malformed are dropped cleanly on the server with rate-limited debug
+  logging and are never forwarded to the client. Matching packets are sent as an HTTP/3 DATAGRAM
+  consisting of `0x00` (Context ID 0) + the raw packet (pre-checked against `max_datagram_size()`;
+  oversized packets are dropped, never fatal).
 - **Signalling** (`ADDRESS_REQUEST` from the client, and the unprompted `ADDRESS_ASSIGN` +
   `ROUTE_ADVERTISEMENT` the proxy sends) travels as RFC 9297 capsules **on the request stream**,
   never in datagrams. A client `ADDRESS_REQUEST` is answered with a matching-Request-ID
   `ADDRESS_ASSIGN`; stream EOF is the tunnel teardown signal.
+
+### Co-hosting with ZeroTier One on Linux
+
+Upstream ZeroTier One (`zerotier-one`) automatically ignores only `lo*`, `zt*`, `tun*`, and `tap*`
+interfaces on Linux. When running `auto-server --enable h3` on the same Linux node as
+`zerotier-one`, add `"masque"` to ZeroTier One's `interfacePrefixBlacklist` in
+`/var/lib/zerotier-one/local.conf` (and restart `zerotier-one`) so ZeroTier does not bind its UDP
+sockets onto `masque0`/`masque1`/… TUN interfaces or transmit VL1 `HELLO`/`ECHO` probes into them:
+
+```json
+{
+  "settings": {
+    "interfacePrefixBlacklist": ["masque"]
+  }
+}
+```
+
+(If you customize `--tun-name` to a different prefix, blacklist that prefix instead.) Even without
+this setting, `auto-server`'s TUN downlink `dst_ip` filter drops those unsolicited packets on the
+server before they can reach any client session, but blacklisting `masque` eliminates the wasted
+local socket bindings and kernel TUN traffic at the source.
 
 ## Authentication (required)
 
@@ -558,8 +584,10 @@ auto-server --enable h3 --key key.pem --cert-chain cert.pem --auth-token <TOKEN>
 ```
 
 `--enable h3`, `--key`, `--cert-chain`, `--auth-token` behave exactly as in §2. `--ip-pool` is the
-server-side address pool. The four DNS/NAT64 flags below are optional and **off by default** — unset,
-nothing beyond RFC 9484's own capsules is sent.
+server-side address pool. `--tun-name <NAME>` sets the Linux `TUNSETIFF` interface name or kernel
+auto-numbering template (default `masque%d` → `masque0`, `masque1`, ...; up to 15 ASCII bytes). The
+four DNS/NAT64 flags below are optional and **off by default** — unset, nothing beyond RFC 9484's
+own capsules is sent.
 
 ### DNS and NAT64 configuration capsules (`draft-ietf-masque-connect-ip-dns-06`)
 
@@ -613,8 +641,9 @@ When enabled, the server validates that the requested gateway:
    broadcast, and reserved `240.0.0.0/4` with `400 Bad Request`).
 2. Matches at least one `--allowed-gateways` CIDR (`403 Forbidden` otherwise).
 3. Does not lie inside `--ip-pool`, is not a local address of the server, and does not resolve to
-   `lo` or a managed `auto*` tun interface (`403 Forbidden` otherwise), and is directly reachable
-   on-link on the outgoing interface (`502 Bad Gateway` otherwise).
+   `lo` or a managed `masque*` (or configured `--tun-name`) tun interface (`403 Forbidden`
+   otherwise), and is directly reachable on-link on the outgoing interface (`502 Bad Gateway`
+   otherwise).
 
 For accepted gateway sessions on Linux, the server maintains a ref-counted policy routing table
 (`2100..=2999`) per gateway (`<gateway>/32 dev <out_dev> scope link` and
@@ -641,10 +670,10 @@ unshare -Urn -- sh -c 'ip link set lo up; exec auto-server --enable h3 --key key
   --ip-dns 8.8.8.8,2001:db8::1 --ip-nat64-prefix 64:ff9b::/96'
 
 # 3. After a client connects you should see:
-#       CONNECT-IP tunnel established tun=tun0 proxy=198.18.0.0 client=198.18.0.2 prefix=30
-#    and `ip addr show tun0` / `ip route show 198.18.0.2/30` should reflect the assignment.
+#       CONNECT-IP tunnel established tun=masque0 proxy=198.18.0.1 client=198.18.0.2 prefix=30
+#    and `ip addr show masque0` / `ip route show 198.18.0.2/30` should reflect the assignment.
 
-# 4. Tear the client down -> tun0 disappears, iptables POSTROUTING/MASQUERADE rule removed,
+# 4. Tear the client down -> masque0 disappears, iptables POSTROUTING/MASQUERADE rule removed,
 #    ip_forward restored to its prior value.
 ```
 

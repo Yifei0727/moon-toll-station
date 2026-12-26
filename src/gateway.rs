@@ -259,10 +259,23 @@ impl fmt::Display for GatewayResolveError {
 impl std::error::Error for GatewayResolveError {}
 
 /// Returns `true` if `dev` matches `auto-server`'s managed CONNECT-IP `tun`
-/// device naming (`auto0`, `auto1`, ...).
+/// device naming (`masque0`, `masque1`, ...; plus legacy `auto0`, `auto1`, ...).
 pub fn is_managed_tun_name(dev: &str) -> bool {
-    dev.strip_prefix("auto")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    matches_tun_name_template(dev, crate::config::DEFAULT_TUN_NAME)
+        || matches_tun_name_template(dev, "auto%d")
+}
+
+/// Returns `true` if `dev` matches a Linux `TUNSETIFF` name template
+/// (e.g. `"masque%d"` matches `"masque0"` and `"masque12"`, whereas a fixed
+/// name like `"vpn0"` matches only `"vpn0"`).
+pub fn matches_tun_name_template(dev: &str, template: &str) -> bool {
+    if let Some((prefix, suffix)) = template.split_once("%d") {
+        dev.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        !template.is_empty() && dev == template
+    }
 }
 
 /// Parse the output of `ip -4 route get <gateway>`.
@@ -340,6 +353,16 @@ pub fn validate_resolved_route(
     route: &ResolvedGatewayRoute,
     tun_dev: Option<&str>,
 ) -> Result<(), GatewayResolveError> {
+    validate_resolved_route_with_template(route, tun_dev, crate::config::DEFAULT_TUN_NAME)
+}
+
+/// Validate a resolved route against both the default managed TUN naming and
+/// the configured `--tun-name` template.
+pub fn validate_resolved_route_with_template(
+    route: &ResolvedGatewayRoute,
+    tun_dev: Option<&str>,
+    tun_template: &str,
+) -> Result<(), GatewayResolveError> {
     if route.is_local {
         return Err(GatewayResolveError::Forbidden(format!(
             "gateway {} is a local/non-unicast route on this host",
@@ -352,7 +375,10 @@ pub fn validate_resolved_route(
             route.gateway
         )));
     }
-    if is_managed_tun_name(&route.out_dev) || tun_dev == Some(route.out_dev.as_str()) {
+    if is_managed_tun_name(&route.out_dev)
+        || matches_tun_name_template(&route.out_dev, tun_template)
+        || tun_dev == Some(route.out_dev.as_str())
+    {
         return Err(GatewayResolveError::Forbidden(format!(
             "gateway {} resolves to managed CONNECT-IP tun interface {}",
             route.gateway, route.out_dev
@@ -444,6 +470,7 @@ struct ManagerState {
 /// rules.
 pub struct GatewayManager<O: GatewayNetOps> {
     pool_cidr: Option<Ipv4Net>,
+    tun_name_template: String,
     ops: O,
     state: Mutex<ManagerState>,
 }
@@ -495,9 +522,17 @@ impl<O: GatewayNetOps> GatewayManager<O> {
         };
         Self {
             pool_cidr,
+            tun_name_template: crate::config::DEFAULT_TUN_NAME.to_string(),
             ops,
             state: Mutex::new(ManagerState::default()),
         }
+    }
+
+    /// Configure the `--tun-name` template used when rejecting gateways that
+    /// resolve to a managed CONNECT-IP `tun` interface.
+    pub fn with_tun_name_template(mut self, template: impl Into<String>) -> Self {
+        self.tun_name_template = template.into();
+        self
     }
 
     /// Resolve `<gateway>` via `ip route get` and verify it is not local, `lo`,
@@ -511,7 +546,7 @@ impl<O: GatewayNetOps> GatewayManager<O> {
             .ops
             .resolve_route(gateway)
             .map_err(|e| GatewayResolveError::Unreachable(format!("{e:#}")))?;
-        validate_resolved_route(&route, None)?;
+        validate_resolved_route_with_template(&route, None, &self.tun_name_template)?;
         Ok(route)
     }
 
@@ -524,7 +559,8 @@ impl<O: GatewayNetOps> GatewayManager<O> {
         client_ip: Ipv4Addr,
         tun_dev: &str,
     ) -> anyhow::Result<GatewaySessionGuard<O>> {
-        validate_resolved_route(route, Some(tun_dev)).map_err(|e| anyhow!("{e}"))?;
+        validate_resolved_route_with_template(route, Some(tun_dev), &self.tun_name_template)
+            .map_err(|e| anyhow!("{e}"))?;
         let pool_cidr = self
             .pool_cidr
             .ok_or_else(|| anyhow!("CONNECT-IP gateway forwarding requires an IPv4 --ip-pool"))?;
@@ -1419,7 +1455,7 @@ mod tests {
         assert_eq!(r.via, None);
         assert!(!r.is_local);
         assert!(r.is_on_link());
-        assert!(validate_resolved_route(&r, Some("auto0")).is_ok());
+        assert!(validate_resolved_route(&r, Some("masque0")).is_ok());
 
         // Local host IP.
         let local = parse_ip_route_get(
@@ -1433,14 +1469,25 @@ mod tests {
             Err(GatewayResolveError::Forbidden(_))
         ));
 
-        // Resolves to auto0 tun interface -> forbidden.
+        // Resolves to masque0 tun interface -> forbidden.
         let tun = parse_ip_route_get(
             Ipv4Addr::new(10, 240, 0, 2),
-            "10.240.0.2 dev auto0 src 10.240.0.1 uid 0\n",
+            "10.240.0.2 dev masque0 src 10.240.0.1 uid 0\n",
         )
         .unwrap();
         assert!(matches!(
             validate_resolved_route(&tun, None),
+            Err(GatewayResolveError::Forbidden(_))
+        ));
+
+        // Resolves to custom --tun-name template interface -> forbidden.
+        let custom_tun = parse_ip_route_get(
+            Ipv4Addr::new(10, 240, 0, 2),
+            "10.240.0.2 dev vpn0 src 10.240.0.1 uid 0\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_resolved_route_with_template(&custom_tun, None, "vpn%d"),
             Err(GatewayResolveError::Forbidden(_))
         ));
 
@@ -1472,12 +1519,24 @@ mod tests {
 
     #[test]
     fn managed_tun_name_detection() {
+        assert!(is_managed_tun_name("masque0"));
+        assert!(is_managed_tun_name("masque12"));
+        assert!(!is_managed_tun_name("masque"));
+        assert!(!is_managed_tun_name("masqueeth0"));
+        // Legacy auto%d naming remains recognized as a managed TUN.
         assert!(is_managed_tun_name("auto0"));
         assert!(is_managed_tun_name("auto12"));
         assert!(!is_managed_tun_name("auto"));
         assert!(!is_managed_tun_name("autoeth0"));
         assert!(!is_managed_tun_name("zt0"));
         assert!(!is_managed_tun_name("eth0"));
+
+        // Custom --tun-name template matching.
+        assert!(matches_tun_name_template("vpn0", "vpn%d"));
+        assert!(matches_tun_name_template("vpn42", "vpn%d"));
+        assert!(!matches_tun_name_template("vpn", "vpn%d"));
+        assert!(matches_tun_name_template("custom0", "custom0"));
+        assert!(!matches_tun_name_template("custom1", "custom0"));
     }
 
     // -----------------------------------------------------------------------
@@ -1662,7 +1721,7 @@ mod tests {
 
         // Session 1 -> gw_a (allocates table 2100, lowers all+zt0 rp_filter 1->2, adds MASQUERADE).
         let g1 = mgr
-            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 2), "masque0")
             .unwrap();
         assert_eq!(g1.table_id(), GATEWAY_TABLE_START);
         {
@@ -1677,7 +1736,7 @@ mod tests {
 
         // Session 2 -> gw_a (reuses table 2100, bumps refcount to 2).
         let g2 = mgr
-            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 6), "auto1")
+            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 6), "masque1")
             .unwrap();
         assert_eq!(g2.table_id(), GATEWAY_TABLE_START);
         assert_eq!(mgr.snapshot().gateway_tables[&gw_a], (2100, 2));
@@ -1686,7 +1745,7 @@ mod tests {
 
         // Session 3 -> gw_b on same zt0 (allocates table 2101, shares zt0 NAT & rp_filter).
         let g3 = mgr
-            .attach_session(&route_b, Ipv4Addr::new(10, 240, 0, 10), "auto2")
+            .attach_session(&route_b, Ipv4Addr::new(10, 240, 0, 10), "masque2")
             .unwrap();
         assert_eq!(g3.table_id(), GATEWAY_TABLE_START + 1);
         assert_eq!(mgr.snapshot().device_refs["zt0"], 3);
@@ -1727,7 +1786,7 @@ mod tests {
 
         // New session for gw_a reuses freed lowest table ID 2100.
         let g4 = mgr
-            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 14), "auto3")
+            .attach_session(&route_a, Ipv4Addr::new(10, 240, 0, 14), "masque3")
             .unwrap();
         assert_eq!(g4.table_id(), GATEWAY_TABLE_START);
 
@@ -1771,7 +1830,7 @@ mod tests {
         ));
         let route = mgr.resolve_and_validate(gw).unwrap();
         let g = mgr
-            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "masque0")
             .unwrap();
         drop(g);
 
@@ -1801,7 +1860,7 @@ mod tests {
         let mgr = Arc::new(GatewayManager::new(IpNet::V4(pool_v4), ops.clone()));
         let route = mgr.resolve_and_validate(gw).unwrap();
         let g = mgr
-            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "masque0")
             .unwrap();
         drop(g);
 
@@ -1831,7 +1890,7 @@ mod tests {
         ));
         let route = mgr.resolve_and_validate(gw).unwrap();
         assert!(
-            mgr.attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            mgr.attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "masque0")
                 .is_err()
         );
 
@@ -1874,13 +1933,13 @@ mod tests {
 
         // Session 1 succeeds.
         let g1 = mgr
-            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            .attach_session(&route, Ipv4Addr::new(10, 240, 0, 2), "masque0")
             .unwrap();
 
         // Session 2 fails on add_session_rule -> must NOT flush table 2100 or drop NAT/RPF!
         ops.inner.lock().unwrap().fail_on_add_rule = true;
         assert!(
-            mgr.attach_session(&route, Ipv4Addr::new(10, 240, 0, 6), "auto1")
+            mgr.attach_session(&route, Ipv4Addr::new(10, 240, 0, 6), "masque1")
                 .is_err()
         );
 
@@ -1894,7 +1953,7 @@ mod tests {
             assert_eq!(ms.installed_forwards.len(), 1);
             assert!(
                 ms.installed_forwards
-                    .contains(&("auto0".into(), "zt0".into()))
+                    .contains(&("masque0".into(), "zt0".into()))
             );
         }
         assert_eq!(mgr.snapshot().global_refs, 1);
@@ -1940,10 +1999,10 @@ mod tests {
         let r_wg = mgr.resolve_and_validate(gw_wg).unwrap();
 
         let g_zt = mgr
-            .attach_session(&r_zt, Ipv4Addr::new(10, 240, 0, 2), "auto0")
+            .attach_session(&r_zt, Ipv4Addr::new(10, 240, 0, 2), "masque0")
             .unwrap();
         let g_wg = mgr
-            .attach_session(&r_wg, Ipv4Addr::new(10, 240, 0, 6), "auto1")
+            .attach_session(&r_wg, Ipv4Addr::new(10, 240, 0, 6), "masque1")
             .unwrap();
 
         // Dropping zt session restores zt0 rp_filter & NAT, while wg0 & all stay at 2!

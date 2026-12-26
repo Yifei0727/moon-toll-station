@@ -10,6 +10,73 @@ use tracing::Level;
 
 use crate::capsule;
 
+/// Default Linux `TUNSETIFF` interface name template for `CONNECT-IP` sessions.
+///
+/// The kernel replaces `%d` with the lowest unused index (`masque0`, `masque1`,
+/// ...), matching the `masque*` naming convention alongside `wg*` / `zt*` and
+/// allowing concurrent `CONNECT-IP` sessions without name collisions.
+pub const DEFAULT_TUN_NAME: &str = "masque%d";
+
+/// Maximum length of a Linux network interface name excluding the trailing NUL
+/// (`IFNAMSIZ - 1 = 15`).
+pub const MAX_TUN_NAME_LEN: usize = 15;
+
+/// Validate a `--tun-name` value against Linux `IFNAMSIZ` and `dev_alloc_name`
+/// constraints so invalid names fail fast at startup.
+pub fn validate_tun_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() {
+        bail!("--tun-name must not be empty");
+    }
+    if name.len() > MAX_TUN_NAME_LEN {
+        bail!(
+            "--tun-name {name:?} is too long ({} bytes; Linux IFNAMSIZ limit is {MAX_TUN_NAME_LEN} bytes)",
+            name.len()
+        );
+    }
+    if name == "." || name == ".." {
+        bail!("--tun-name {name:?} is not a valid Linux interface name");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+    {
+        bail!(
+            "--tun-name {name:?} contains invalid characters (only printable ASCII without whitespace, '/', or ':' is allowed)"
+        );
+    }
+    let bytes = name.as_bytes();
+    let mut percent_d_count = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'd' {
+                percent_d_count += 1;
+                i += 2;
+                continue;
+            }
+            bail!(
+                "--tun-name {name:?} contains an unsupported '%' format specifier; only a single '%d' is supported by Linux TUNSETIFF"
+            );
+        }
+        i += 1;
+    }
+    if percent_d_count > 1 {
+        bail!("--tun-name {name:?} may contain at most one '%d' placeholder");
+    }
+    Ok(())
+}
+
+/// Expand a Linux `TUNSETIFF` name template for a given numeric index
+/// (e.g. `"masque%d"` + `0` -> `"masque0"`). Templates without `%d` are
+/// returned unchanged.
+pub fn expand_tun_name_template(template: &str, index: u32) -> String {
+    if let Some((prefix, suffix)) = template.split_once("%d") {
+        format!("{prefix}{index}{suffix}")
+    } else {
+        template.to_string()
+    }
+}
+
 /// Top-level CLI: optional server configuration flags plus an optional subcommand.
 #[derive(Debug, Parser)]
 #[command(
@@ -172,6 +239,14 @@ pub struct AppConfig {
 
     #[arg(
         long,
+        value_name = "NAME",
+        default_value = DEFAULT_TUN_NAME,
+        help = "Linux TUN interface name or kernel auto-numbering template for CONNECT-IP sessions (e.g. 'masque%d' -> masque0, masque1, ...; up to 15 ASCII bytes). Default 'masque%d'."
+    )]
+    pub tun_name: String,
+
+    #[arg(
+        long,
         value_name = "IP[,IP...]",
         help = "DNS resolvers to advertise to CONNECT-IP clients in a DNS_ASSIGN capsule (draft-ietf-masque-connect-ip-dns-06 §3.4, an unapproved draft — see docs/QUIC.md). IPv4 and IPv6 accepted; repeatable and/or comma-separated. Each address becomes its own nameserver with increasing SVCB service priority, so the order given IS the preference order. Unset (the default) means no DNS capsule is sent at all, preserving today's behaviour. Requires --enable h3."
     )]
@@ -322,6 +397,7 @@ impl AppConfig {
                  smaller values cannot carry the initial handshake packets"
             );
         }
+        validate_tun_name(&self.tun_name)?;
         let _ = self.parsed_allowed_gateways()?;
         Ok(())
     }
@@ -943,5 +1019,58 @@ mod tests {
             .validate()
             .expect_err("bare IP without CIDR prefix must be rejected");
         assert!(err.to_string().contains("--allowed-gateways"), "got: {err}");
+    }
+
+    #[test]
+    fn tun_name_defaults_to_masque_and_expands_to_masque0() {
+        let cfg = config_from(H3_ARGS);
+        assert_eq!(cfg.tun_name, super::DEFAULT_TUN_NAME);
+        assert_eq!(cfg.tun_name, "masque%d");
+        assert_eq!(super::expand_tun_name_template(&cfg.tun_name, 0), "masque0");
+        assert_eq!(super::expand_tun_name_template(&cfg.tun_name, 1), "masque1");
+        cfg.validate().expect("default --tun-name is valid");
+    }
+
+    #[test]
+    fn tun_name_custom_values_and_validation() {
+        for good in [
+            "masque%d",
+            "masque0",
+            "tun-masque%d",
+            "vpn0",
+            "auto%d",
+            "0123456789abcde",
+        ] {
+            let mut args = H3_ARGS.to_vec();
+            args.extend_from_slice(&["--tun-name", good]);
+            let cfg = config_from(&args);
+            assert_eq!(cfg.tun_name, good);
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("{good:?} should be valid: {e}"));
+        }
+        assert_eq!(super::expand_tun_name_template("vpn0", 0), "vpn0");
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "masque/0",
+            "masque:0",
+            "masque 0",
+            "masque%s",
+            "masque%",
+            "masque%d%d",
+            "0123456789abcdef", // 16 bytes >= IFNAMSIZ
+        ] {
+            let mut args = H3_ARGS.to_vec();
+            args.extend_from_slice(&["--tun-name", bad]);
+            let err = config_from(&args)
+                .validate()
+                .expect_err("invalid --tun-name must be rejected");
+            assert!(
+                err.to_string().contains("--tun-name"),
+                "expected --tun-name error for {bad:?}, got: {err}"
+            );
+        }
     }
 }

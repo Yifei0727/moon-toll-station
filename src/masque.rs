@@ -46,11 +46,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-// Only used by the Linux-only CONNECT-IP helpers below.
+// Only used by the Linux-only CONNECT-IP helpers and cross-platform tests below.
 #[cfg(any(target_os = "linux", test))]
-use std::net::Ipv4Addr;
-#[cfg(target_os = "linux")]
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 // Only needed for the CONNECT-IP address pool (Linux-only data plane).
 #[cfg(target_os = "linux")]
 use std::sync::Mutex as StdMutex;
@@ -402,7 +400,10 @@ impl MasqueServer {
             let pool_obj = IpPool::new(&self.config.ip_pool)?;
             let pool_cidr = pool_obj.cidr();
             let pool = Arc::new(StdMutex::new(pool_obj));
-            let mgr = Arc::new(LinuxGatewayManager::new(pool_cidr, LinuxGatewayOps));
+            let mgr = Arc::new(
+                LinuxGatewayManager::new(pool_cidr, LinuxGatewayOps)
+                    .with_tun_name_template(self.config.tun_name.clone()),
+            );
             (pool, pool_cidr, mgr)
         };
         #[cfg(not(target_os = "linux"))]
@@ -983,7 +984,7 @@ where
     let mtu = mtu.filter(|m| *m > 0);
 
     // Create the `tun` device + routing + NAT. Requires root (CAP_NET_ADMIN).
-    let tun = match TunDevice::create("auto%d", proxy_addr, client_addr, prefix, mtu) {
+    let tun = match TunDevice::create(&config.tun_name, proxy_addr, client_addr, prefix, mtu) {
         Ok(t) => t,
         Err(e) => {
             warn!(peer = %peer, client = %client_addr, error = %e, "failed to create tun device");
@@ -1214,16 +1215,57 @@ where
 
     // Data plane: tun <-> HTTP/3 DATAGRAMs (Context ID 0 + raw IP packet).
     let mut buf = vec![0u8; 65535];
+    let mut drop_log_limiter = DropLogLimiter::new(TUN_DROP_LOG_INTERVAL);
     loop {
         tokio::select! {
             read = tun.read_packet(&mut buf) => {
                 match read {
                     Ok(n) if n > 0 => {
+                        let pkt = &buf[..n];
+                        match classify_tun_downlink_packet(pkt, client_addr) {
+                            TunPacketDisposition::Forward => {}
+                            TunPacketDisposition::DropDstMismatch { src, dst, len } => {
+                                if let Some((suppressed, total_dropped)) =
+                                    drop_log_limiter.record_drop(std::time::Instant::now())
+                                {
+                                    debug!(
+                                        peer = %peer,
+                                        tun = %tun.name(),
+                                        assigned_ip = %client_addr,
+                                        src = %src,
+                                        dst = %dst,
+                                        len,
+                                        suppressed,
+                                        total_dropped,
+                                        "dropping TUN packet whose dst_ip does not match assigned client IP"
+                                    );
+                                }
+                                continue;
+                            }
+                            TunPacketDisposition::DropMalformed { version, len } => {
+                                if let Some((suppressed, total_dropped)) =
+                                    drop_log_limiter.record_drop(std::time::Instant::now())
+                                {
+                                    debug!(
+                                        peer = %peer,
+                                        tun = %tun.name(),
+                                        assigned_ip = %client_addr,
+                                        ip_version = version,
+                                        len,
+                                        suppressed,
+                                        total_dropped,
+                                        "dropping malformed/unsupported IP packet read from TUN"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+
                         // RFC 9484 §4.2: HTTP Datagram payload = Context ID
                         // (varint) + IP packet. Context ID 0 = single 0x00 byte.
                         let mut dgram = BytesMut::with_capacity(1 + n);
                         dgram.put_u8(0x00);
-                        dgram.extend_from_slice(&buf[..n]);
+                        dgram.extend_from_slice(pkt);
                         let dgram = dgram.freeze();
                         let too_big = match quinn_conn.max_datagram_size() {
                             Some(max) => dgram.len() + DATAGRAM_OVERHEAD > max,
@@ -1287,6 +1329,128 @@ where
     // iptables rules, and restores `ip_forward`. The capsule reader task owns
     // the request stream halves and finishes the stream when it observes EOF.
     Ok(())
+}
+
+/// Minimum interval between debug log lines emitted for dropped unsolicited
+/// packets read from a `CONNECT-IP` `tun` device.
+#[cfg(any(target_os = "linux", test))]
+const TUN_DROP_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Result of inspecting a raw IP packet read from a `CONNECT-IP` `tun` device
+/// before forwarding it over the session's HTTP/3 DATAGRAM channel.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunPacketDisposition {
+    /// Outer IP destination matches the session's assigned client address.
+    Forward,
+    /// Packet is truncated, has an invalid header length, or an unsupported IP version.
+    DropMalformed { version: u8, len: usize },
+    /// Valid IPv4/IPv6 header, but `dst` does not match the session's assigned client IP.
+    DropDstMismatch {
+        src: IpAddr,
+        dst: IpAddr,
+        len: usize,
+    },
+}
+
+/// Extract outer IPv4 or IPv6 `(src, dst)` addresses from a raw layer-3 packet.
+#[cfg(any(target_os = "linux", test))]
+fn parse_ip_packet_addrs(pkt: &[u8]) -> Result<(IpAddr, IpAddr), u8> {
+    if pkt.is_empty() {
+        return Err(0);
+    }
+    let version = pkt[0] >> 4;
+    match version {
+        4 => {
+            if pkt.len() < 20 {
+                return Err(4);
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl {
+                return Err(4);
+            }
+            let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            Ok((IpAddr::V4(src), IpAddr::V4(dst)))
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return Err(6);
+            }
+            let src_bytes: [u8; 16] = pkt[8..24].try_into().expect("16-byte IPv6 src");
+            let dst_bytes: [u8; 16] = pkt[24..40].try_into().expect("16-byte IPv6 dst");
+            Ok((
+                IpAddr::V6(Ipv6Addr::from(src_bytes)),
+                IpAddr::V6(Ipv6Addr::from(dst_bytes)),
+            ))
+        }
+        other => Err(other),
+    }
+}
+
+/// Decide whether a raw IP packet read from a session's `tun` device should be
+/// forwarded to the client assigned `assigned_ip`.
+///
+/// Linux `tun` devices can deliver locally generated packets not addressed to
+/// the tunnel client (e.g. IPv6 Router Solicitations to `ff02::2`, IGMP/MLD
+/// reports, or UDP probes from co-hosted daemons such as `zerotier-one` when
+/// the interface prefix is not blacklisted). Only packets whose outer IPv4/IPv6
+/// destination address strictly matches `assigned_ip` are forwarded.
+#[cfg(any(target_os = "linux", test))]
+fn classify_tun_downlink_packet(pkt: &[u8], assigned_ip: IpAddr) -> TunPacketDisposition {
+    match parse_ip_packet_addrs(pkt) {
+        Ok((_, dst)) if dst == assigned_ip => TunPacketDisposition::Forward,
+        Ok((src, dst)) => TunPacketDisposition::DropDstMismatch {
+            src,
+            dst,
+            len: pkt.len(),
+        },
+        Err(version) => TunPacketDisposition::DropMalformed {
+            version,
+            len: pkt.len(),
+        },
+    }
+}
+
+/// Interval rate limiter for noisy TUN downlink drop debug logs.
+/// Emits the first drop immediately, then suppresses subsequent drops until
+/// `interval` has elapsed, returning `(suppressed_since_last, total_dropped)`
+/// whenever a log line should be emitted.
+#[cfg(any(target_os = "linux", test))]
+struct DropLogLimiter {
+    interval: Duration,
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+    total_dropped: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DropLogLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_logged: None,
+            suppressed: 0,
+            total_dropped: 0,
+        }
+    }
+
+    fn record_drop(&mut self, now: std::time::Instant) -> Option<(u64, u64)> {
+        self.total_dropped += 1;
+        let should_log = match self.last_logged {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.interval,
+        };
+        if should_log {
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            self.last_logged = Some(now);
+            Some((suppressed, self.total_dropped))
+        } else {
+            self.suppressed += 1;
+            None
+        }
+    }
 }
 
 /// Validate a `CONNECT-UDP` request. Returns the resolved `(host, port)` target
@@ -1763,8 +1927,10 @@ async fn load_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_max_mtu, check_proxy_auth, is_connect_ip_path, parse_target, validate_connect_ip,
-        validate_connect_ip_with_gateway, validate_connect_udp, validate_tcp_connect,
+        DropLogLimiter, TUN_DROP_LOG_INTERVAL, TunPacketDisposition, apply_max_mtu,
+        check_proxy_auth, classify_tun_downlink_packet, is_connect_ip_path, parse_target,
+        validate_connect_ip, validate_connect_ip_with_gateway, validate_connect_udp,
+        validate_tcp_connect,
     };
     use crate::gateway::{AllowedGateways, GATEWAY_HEADER};
     use base64::Engine;
@@ -2511,6 +2677,251 @@ async fn tcp_connect_pipe_logic_round_trips_and_eof_closes() {
     assert!(to_client.await.is_ok());
     assert!(echo.await.is_ok());
 }
+
+    fn make_ipv4_packet(
+        src: std::net::Ipv4Addr,
+        dst: std::net::Ipv4Addr,
+        ihl_words: u8,
+        payload_len: usize,
+    ) -> Vec<u8> {
+        let hdr_len = (ihl_words as usize) * 4;
+        let total = hdr_len + payload_len;
+        let mut pkt = vec![0u8; total];
+        pkt[0] = (4 << 4) | (ihl_words & 0x0f);
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    fn make_ipv6_packet(
+        src: std::net::Ipv6Addr,
+        dst: std::net::Ipv6Addr,
+        payload_len: usize,
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + payload_len];
+        pkt[0] = 6 << 4;
+        pkt[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        pkt[6] = 17; // UDP
+        pkt[7] = 64; // Hop Limit
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt
+    }
+
+    #[test]
+    fn tun_downlink_filter_forwards_matching_ipv4_and_ipv6_dst() {
+        let assigned_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 240, 0, 78));
+        let v4_pkt = make_ipv4_packet(
+            std::net::Ipv4Addr::new(1, 1, 1, 1),
+            std::net::Ipv4Addr::new(10, 240, 0, 78),
+            5,
+            28,
+        );
+        assert_eq!(
+            classify_tun_downlink_packet(&v4_pkt, assigned_v4),
+            TunPacketDisposition::Forward
+        );
+
+        // IPv4 packet with IP options (IHL = 6 -> 24-byte header) must also forward.
+        let v4_opts = make_ipv4_packet(
+            std::net::Ipv4Addr::new(1, 1, 1, 1),
+            std::net::Ipv4Addr::new(10, 240, 0, 78),
+            6,
+            16,
+        );
+        assert_eq!(
+            classify_tun_downlink_packet(&v4_opts, assigned_v4),
+            TunPacketDisposition::Forward
+        );
+
+        let assigned_v6 = std::net::IpAddr::V6("2001:db8:1::2".parse().unwrap());
+        let v6_pkt = make_ipv6_packet(
+            "2001:db8:2::1".parse().unwrap(),
+            "2001:db8:1::2".parse().unwrap(),
+            24,
+        );
+        assert_eq!(
+            classify_tun_downlink_packet(&v6_pkt, assigned_v6),
+            TunPacketDisposition::Forward
+        );
+    }
+
+    #[test]
+    fn tun_downlink_filter_drops_mismatched_and_cross_session_packets() {
+        let assigned_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 240, 0, 78));
+
+        // Co-hosted daemon (e.g. ZeroTier One) sending outbound UDP from the proxy
+        // end of the PtP TUN (10.240.0.77) to an external IP must be dropped.
+        let zt_hello = make_ipv4_packet(
+            std::net::Ipv4Addr::new(10, 240, 0, 77),
+            std::net::Ipv4Addr::new(198, 51, 100, 66),
+            5,
+            179, // 20 + 179 = 199 bytes
+        );
+        assert_eq!(
+            classify_tun_downlink_packet(&zt_hello, assigned_v4),
+            TunPacketDisposition::DropDstMismatch {
+                src: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 240, 0, 77)),
+                dst: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 66)),
+                len: 199,
+            }
+        );
+
+        // Packet destined for a different client session (10.240.0.82) must never
+        // be forwarded to the 10.240.0.78 session.
+        let other_client = make_ipv4_packet(
+            std::net::Ipv4Addr::new(1, 1, 1, 1),
+            std::net::Ipv4Addr::new(10, 240, 0, 82),
+            5,
+            36,
+        );
+        assert_eq!(
+            classify_tun_downlink_packet(&other_client, assigned_v4),
+            TunPacketDisposition::DropDstMismatch {
+                src: std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+                dst: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 240, 0, 82)),
+                len: 56,
+            }
+        );
+
+        // Multicast / broadcast packets must be dropped.
+        let igmp = make_ipv4_packet(
+            std::net::Ipv4Addr::new(10, 240, 0, 77),
+            std::net::Ipv4Addr::new(224, 0, 0, 22),
+            5,
+            12,
+        );
+        assert!(matches!(
+            classify_tun_downlink_packet(&igmp, assigned_v4),
+            TunPacketDisposition::DropDstMismatch { .. }
+        ));
+
+        // Kernel IPv6 Router Solicitation (fe80::1 -> ff02::2) on IPv4 session must
+        // be dropped (family + dst mismatch).
+        let ipv6_rs = make_ipv6_packet("fe80::1".parse().unwrap(), "ff02::2".parse().unwrap(), 8);
+        assert_eq!(
+            classify_tun_downlink_packet(&ipv6_rs, assigned_v4),
+            TunPacketDisposition::DropDstMismatch {
+                src: std::net::IpAddr::V6("fe80::1".parse().unwrap()),
+                dst: std::net::IpAddr::V6("ff02::2".parse().unwrap()),
+                len: 48,
+            }
+        );
+
+        // IPv6 session must drop IPv6 RS, other IPv6 destinations, and IPv4 packets.
+        let assigned_v6 = std::net::IpAddr::V6("2001:db8:1::2".parse().unwrap());
+        assert!(matches!(
+            classify_tun_downlink_packet(&ipv6_rs, assigned_v6),
+            TunPacketDisposition::DropDstMismatch { .. }
+        ));
+        let other_v6 = make_ipv6_packet(
+            "2001:db8:2::1".parse().unwrap(),
+            "2001:db8:1::99".parse().unwrap(),
+            16,
+        );
+        assert!(matches!(
+            classify_tun_downlink_packet(&other_v6, assigned_v6),
+            TunPacketDisposition::DropDstMismatch { .. }
+        ));
+        assert!(matches!(
+            classify_tun_downlink_packet(&zt_hello, assigned_v6),
+            TunPacketDisposition::DropDstMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn tun_downlink_filter_drops_malformed_packets() {
+        let assigned_v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 240, 0, 78));
+
+        assert_eq!(
+            classify_tun_downlink_packet(&[], assigned_v4),
+            TunPacketDisposition::DropMalformed { version: 0, len: 0 }
+        );
+        // Truncated IPv4 header (< 20 bytes).
+        let mut short_v4 = vec![0u8; 19];
+        short_v4[0] = 0x45;
+        assert_eq!(
+            classify_tun_downlink_packet(&short_v4, assigned_v4),
+            TunPacketDisposition::DropMalformed {
+                version: 4,
+                len: 19,
+            }
+        );
+        // IPv4 with invalid IHL (< 5).
+        let mut bad_ihl = vec![0u8; 20];
+        bad_ihl[0] = 0x44;
+        assert_eq!(
+            classify_tun_downlink_packet(&bad_ihl, assigned_v4),
+            TunPacketDisposition::DropMalformed {
+                version: 4,
+                len: 20,
+            }
+        );
+        // IPv4 with IHL exceeding packet length (IHL=6 -> 24 bytes, len=20).
+        let mut ihl_oob = vec![0u8; 20];
+        ihl_oob[0] = 0x46;
+        assert_eq!(
+            classify_tun_downlink_packet(&ihl_oob, assigned_v4),
+            TunPacketDisposition::DropMalformed {
+                version: 4,
+                len: 20,
+            }
+        );
+        // Truncated IPv6 header (< 40 bytes).
+        let mut short_v6 = vec![0u8; 39];
+        short_v6[0] = 0x60;
+        assert_eq!(
+            classify_tun_downlink_packet(&short_v6, assigned_v4),
+            TunPacketDisposition::DropMalformed {
+                version: 6,
+                len: 39,
+            }
+        );
+        // Unknown IP version (version 5).
+        let mut bad_ver = vec![0u8; 40];
+        bad_ver[0] = 0x50;
+        assert_eq!(
+            classify_tun_downlink_packet(&bad_ver, assigned_v4),
+            TunPacketDisposition::DropMalformed {
+                version: 5,
+                len: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn drop_log_limiter_rate_limits_and_counts_suppressed_drops() {
+        let interval = TUN_DROP_LOG_INTERVAL;
+        let mut limiter = DropLogLimiter::new(interval);
+        let t0 = std::time::Instant::now();
+
+        // First drop logs immediately.
+        assert_eq!(limiter.record_drop(t0), Some((0, 1)));
+        // Drops inside the window are suppressed.
+        assert_eq!(
+            limiter.record_drop(t0 + std::time::Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.record_drop(t0 + std::time::Duration::from_secs(15)),
+            None
+        );
+        assert_eq!(
+            limiter.record_drop(t0 + interval - std::time::Duration::from_secs(1)),
+            None
+        );
+        // Drop at interval boundary logs and reports 3 suppressed drops + 5 total.
+        assert_eq!(limiter.record_drop(t0 + interval), Some((3, 5)));
+        // Next drop inside new window is suppressed, then subsequent window logs.
+        assert_eq!(
+            limiter.record_drop(t0 + interval + std::time::Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(limiter.record_drop(t0 + interval * 2), Some((1, 7)));
+    }
 
 }
 

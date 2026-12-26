@@ -32,6 +32,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use http::{Request, StatusCode};
@@ -53,6 +54,10 @@ pub const GATEWAY_TABLE_START: u32 = 2100;
 
 /// Last policy routing table ID reserved for per-gateway tables (inclusive).
 pub const GATEWAY_TABLE_END: u32 = 2999;
+
+/// Default interval for periodic self-healing reconciliation of active
+/// per-session gateway routing tables, policy rules, NAT, and RPF settings.
+pub const GATEWAY_RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Parsed IPv4 CIDR allowlist from `--allowed-gateways`.
 /// Empty means gateway selection is disabled (all gateway requests return 403).
@@ -348,6 +353,92 @@ pub fn parse_ip_route_get(gateway: Ipv4Addr, stdout: &str) -> anyhow::Result<Res
     })
 }
 
+/// Returns `true` iff `ip -4 route show table <tid>` output contains the
+/// expected `default via <gateway> dev <out_dev>` route (and, when `on_link`
+/// is true, the `<gateway>` host link route on `out_dev`).
+pub fn parse_table_has_gateway_routes(
+    stdout: &str,
+    gateway: Ipv4Addr,
+    out_dev: &str,
+    on_link: bool,
+) -> bool {
+    let gw_str = gateway.to_string();
+    let gw_host = format!("{gateway}/32");
+    let mut has_default = false;
+    let mut has_host = !on_link;
+
+    for raw_line in stdout.lines() {
+        let tokens: Vec<&str> = raw_line.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut via: Option<&str> = None;
+        let mut dev: Option<&str> = None;
+        let mut i = 1;
+        while i < tokens.len() {
+            match tokens[i] {
+                "via" if i + 1 < tokens.len() => {
+                    via = Some(tokens[i + 1]);
+                    i += 2;
+                }
+                "dev" if i + 1 < tokens.len() => {
+                    dev = Some(tokens[i + 1]);
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if tokens[0] == "default" && via == Some(gw_str.as_str()) && dev == Some(out_dev) {
+            has_default = true;
+        } else if (tokens[0] == gw_str || tokens[0] == gw_host) && dev == Some(out_dev) {
+            has_host = true;
+        }
+    }
+
+    has_default && has_host
+}
+
+/// Returns `true` iff `ip -4 rule show` output contains the session's policy
+/// routing rule (`<GATEWAY_RULE_PREF>: from <client_ip>[/32] lookup <table_id>`).
+pub fn parse_rules_has_session(stdout: &str, client_ip: Ipv4Addr, table_id: u32) -> bool {
+    let pref_tok = format!("{GATEWAY_RULE_PREF}:");
+    let ip_str = client_ip.to_string();
+    let ip_cidr = format!("{client_ip}/32");
+    let tid_str = table_id.to_string();
+
+    for raw_line in stdout.lines() {
+        let tokens: Vec<&str> = raw_line.split_whitespace().collect();
+        if tokens.first().copied() != Some(pref_tok.as_str()) {
+            continue;
+        }
+        let mut from_ok = false;
+        let mut lookup_ok = false;
+        let mut i = 1;
+        while i < tokens.len() {
+            match tokens[i] {
+                "from" if i + 1 < tokens.len() => {
+                    let v = tokens[i + 1];
+                    if v == ip_str || v == ip_cidr {
+                        from_ok = true;
+                    }
+                    i += 2;
+                }
+                "lookup" if i + 1 < tokens.len() => {
+                    if tokens[i + 1] == tid_str {
+                        lookup_ok = true;
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if from_ok && lookup_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validate a resolved route before allowing a session to use it as a next-hop.
 pub fn validate_resolved_route(
     route: &ResolvedGatewayRoute,
@@ -415,9 +506,19 @@ pub trait GatewayNetOps: Send + Sync + 'static {
         on_link: bool,
     ) -> anyhow::Result<()>;
 
+    fn has_table_routes(
+        &self,
+        table_id: u32,
+        gateway: Ipv4Addr,
+        out_dev: &str,
+        on_link: bool,
+    ) -> anyhow::Result<bool>;
+
     fn flush_table(&self, table_id: u32) -> anyhow::Result<()>;
 
     fn add_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<()>;
+
+    fn has_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<bool>;
 
     fn del_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<()>;
 
@@ -434,7 +535,36 @@ pub trait GatewayNetOps: Send + Sync + 'static {
 
     fn add_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<()>;
 
+    /// Idempotently ensure both `FORWARD` rules (`tun_dev -> out_dev` and
+    /// `out_dev -> tun_dev ESTABLISHED,RELATED`) exist. Returns `Ok(true)` if
+    /// one or both rules were missing and had to be restored.
+    fn ensure_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<bool>;
+
     fn remove_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<()>;
+}
+
+/// Summary of mutations performed by a single [`GatewayManager::reconcile_once`]
+/// self-healing pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub tables_restored: usize,
+    pub rules_restored: usize,
+    pub rp_filters_restored: usize,
+    pub nat_rules_restored: usize,
+    pub forward_rules_restored: usize,
+    pub out_dev_migrated: usize,
+    pub errors: usize,
+}
+
+impl ReconcileReport {
+    pub fn any_restored(&self) -> bool {
+        self.tables_restored > 0
+            || self.rules_restored > 0
+            || self.rp_filters_restored > 0
+            || self.nat_rules_restored > 0
+            || self.forward_rules_restored > 0
+            || self.out_dev_migrated > 0
+    }
 }
 
 #[derive(Debug)]
@@ -451,7 +581,15 @@ struct DeviceState {
 struct GatewayTableState {
     table_id: u32,
     out_dev: String,
+    on_link: bool,
     refs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveSessionState {
+    gateway: Ipv4Addr,
+    table_id: u32,
+    tun_dev: String,
 }
 
 #[derive(Debug, Default)]
@@ -462,7 +600,7 @@ struct ManagerState {
     devices: HashMap<String, DeviceState>,
     gateways: HashMap<Ipv4Addr, GatewayTableState>,
     used_tables: BTreeSet<u32>,
-    active_sessions: HashMap<Ipv4Addr, (Ipv4Addr, u32)>,
+    active_sessions: HashMap<Ipv4Addr, ActiveSessionState>,
 }
 
 /// Ref-counted manager for per-gateway policy routing tables, per-interface
@@ -760,14 +898,21 @@ impl<O: GatewayNetOps> GatewayManager<O> {
                 GatewayTableState {
                     table_id,
                     out_dev: effective_out_dev.clone(),
+                    on_link: route.is_on_link(),
                     refs: 1,
                 },
             );
         } else {
             st.gateways.get_mut(&route.gateway).unwrap().refs += 1;
         }
-        st.active_sessions
-            .insert(client_ip, (route.gateway, table_id));
+        st.active_sessions.insert(
+            client_ip,
+            ActiveSessionState {
+                gateway: route.gateway,
+                table_id,
+                tun_dev: tun_dev.to_string(),
+            },
+        );
 
         info!(
             gateway = %route.gateway,
@@ -789,16 +934,387 @@ impl<O: GatewayNetOps> GatewayManager<O> {
         })
     }
 
+    /// Returns `true` if at least one gateway-routed session is currently active.
+    pub fn has_active_sessions(&self) -> bool {
+        self.state.lock().unwrap().global_refs > 0
+    }
+
+    /// Spawn a lightweight background reconciliation loop that periodically
+    /// verifies and restores per-gateway routing tables, per-session `ip rule`s,
+    /// `rp_filter`, `MASQUERADE`, and `FORWARD` rules for active gateway
+    /// sessions (self-healing after `systemd-networkd` or `zerotier-one`
+    /// restarts mid-session). Exits cleanly when `shutdown` is triggered.
+    pub fn spawn_reconcile_loop(
+        self: &Arc<Self>,
+        interval: Duration,
+        shutdown: crate::shutdown::Shutdown,
+    ) -> tokio::task::JoinHandle<()> {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate t=0 tick; first check runs after `interval`.
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.wait() => {
+                        debug!("gateway reconciliation loop stopping on shutdown");
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        if !mgr.has_active_sessions() {
+                            continue;
+                        }
+                        let mgr_blocking = Arc::clone(&mgr);
+                        match tokio::task::spawn_blocking(move || mgr_blocking.reconcile_once()).await {
+                            Ok(report) => {
+                                if report.any_restored() || report.errors > 0 {
+                                    info!(
+                                        tables_restored = report.tables_restored,
+                                        rules_restored = report.rules_restored,
+                                        rp_filters_restored = report.rp_filters_restored,
+                                        nat_rules_restored = report.nat_rules_restored,
+                                        forward_rules_restored = report.forward_rules_restored,
+                                        out_dev_migrated = report.out_dev_migrated,
+                                        errors = report.errors,
+                                        "reconciled CONNECT-IP gateway routing state"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "gateway reconciliation task failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Idempotently verify and restore host kernel routing/rule/NAT/RPF state
+    /// for all currently active gateway sessions.
+    ///
+    /// Serialized on `self.state` against [`Self::attach_session`] and
+    /// [`Self::detach_session`] so a reconciliation pass can never race with
+    /// session teardown or resurrect rules for a session that has already been
+    /// dropped.
+    pub fn reconcile_once(&self) -> ReconcileReport {
+        let mut st = self.state.lock().unwrap();
+        let mut report = ReconcileReport::default();
+        if st.global_refs == 0 {
+            return report;
+        }
+
+        // 1. Global `all.rp_filter` must stay permissive (0 or 2).
+        match self.ops.read_rp_filter("all") {
+            Ok(1) => match self.ops.write_rp_filter("all", 2) {
+                Ok(()) => {
+                    if st.saved_all_rp_filter.is_none() {
+                        st.saved_all_rp_filter = Some(1);
+                    }
+                    report.rp_filters_restored += 1;
+                }
+                Err(e) => {
+                    warn!(error = %e, "reconcile: failed to restore all.rp_filter=2");
+                    report.errors += 1;
+                }
+            },
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "reconcile: failed to read all.rp_filter");
+                report.errors += 1;
+            }
+        }
+
+        // 2. Re-resolve each active gateway's outgoing interface & ensure its
+        //    policy routing table contains the gateway routes (re-binding to a
+        //    new ifindex or migrated interface name after e.g. zerotier-one
+        //    restarts).
+        let gw_keys: Vec<Ipv4Addr> = st.gateways.keys().copied().collect();
+        for gw in gw_keys {
+            let (table_id, old_out_dev, gw_refs) = {
+                let gw_st = &st.gateways[&gw];
+                (gw_st.table_id, gw_st.out_dev.clone(), gw_st.refs)
+            };
+
+            let resolved = match self.ops.resolve_route(gw) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(
+                        gateway = %gw,
+                        table_id,
+                        error = %e,
+                        "reconcile: gateway route lookup failed; will retry"
+                    );
+                    report.errors += 1;
+                    continue;
+                }
+            };
+            if let Err(e) =
+                validate_resolved_route_with_template(&resolved, None, &self.tun_name_template)
+            {
+                warn!(
+                    gateway = %gw,
+                    table_id,
+                    out_dev = %resolved.out_dev,
+                    error = %e,
+                    "reconcile: resolved gateway route is currently invalid/off-link; will retry"
+                );
+                report.errors += 1;
+                continue;
+            }
+
+            let new_out_dev = resolved.out_dev.clone();
+            let on_link = resolved.is_on_link();
+            if new_out_dev != old_out_dev {
+                // Outgoing interface name changed: reinstall table routes on
+                // `new_out_dev`, migrate device refcounts, and drop stale
+                // FORWARD rules referencing `old_out_dev`.
+                match self
+                    .ops
+                    .install_table_routes(table_id, gw, &new_out_dev, on_link)
+                {
+                    Ok(()) => {
+                        report.tables_restored += 1;
+                        report.out_dev_migrated += 1;
+
+                        let gw_tuns: Vec<String> = st
+                            .active_sessions
+                            .values()
+                            .filter(|s| s.gateway == gw)
+                            .map(|s| s.tun_dev.clone())
+                            .collect();
+                        for tun_dev in gw_tuns {
+                            let _ = self.ops.remove_forward_rules(&tun_dev, &old_out_dev);
+                        }
+
+                        let mut old_dev_cleanup = None;
+                        if let Some(old_dev_st) = st.devices.get_mut(&old_out_dev) {
+                            old_dev_st.refs = old_dev_st.refs.saturating_sub(gw_refs);
+                            if old_dev_st.refs == 0 {
+                                old_dev_cleanup = st.devices.remove(&old_out_dev);
+                            }
+                        }
+                        if let Some(dev_st) = old_dev_cleanup {
+                            if dev_st.added_nat
+                                && let Some(pool_cidr) = self.pool_cidr
+                            {
+                                let _ = self.ops.remove_nat_masquerade(pool_cidr, &old_out_dev);
+                            }
+                            if let Some(orig) = dev_st.saved_rp_filter {
+                                let _ = self.ops.write_rp_filter(&old_out_dev, orig);
+                            }
+                        }
+
+                        st.devices
+                            .entry(new_out_dev.clone())
+                            .and_modify(|d| d.refs += gw_refs)
+                            .or_insert(DeviceState {
+                                refs: gw_refs,
+                                saved_rp_filter: None,
+                                added_nat: false,
+                            });
+
+                        if let Some(gw_st) = st.gateways.get_mut(&gw) {
+                            gw_st.out_dev = new_out_dev.clone();
+                            gw_st.on_link = on_link;
+                        }
+                        info!(
+                            gateway = %gw,
+                            table_id,
+                            old_out_dev = %old_out_dev,
+                            new_out_dev = %new_out_dev,
+                            "reconcile: migrated gateway routing table to new outgoing interface"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            gateway = %gw,
+                            table_id,
+                            new_out_dev = %new_out_dev,
+                            error = %e,
+                            "reconcile: failed to migrate gateway routes"
+                        );
+                        report.errors += 1;
+                    }
+                }
+            } else {
+                if let Some(gw_st) = st.gateways.get_mut(&gw) {
+                    gw_st.on_link = on_link;
+                }
+                let present = match self
+                    .ops
+                    .has_table_routes(table_id, gw, &old_out_dev, on_link)
+                {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        warn!(
+                            gateway = %gw,
+                            table_id,
+                            error = %e,
+                            "reconcile: failed to inspect gateway table; attempting restore"
+                        );
+                        false
+                    }
+                };
+                if !present {
+                    match self
+                        .ops
+                        .install_table_routes(table_id, gw, &old_out_dev, on_link)
+                    {
+                        Ok(()) => {
+                            report.tables_restored += 1;
+                            info!(
+                                gateway = %gw,
+                                table_id,
+                                out_dev = %old_out_dev,
+                                "reconcile: restored missing gateway routing table entries"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                gateway = %gw,
+                                table_id,
+                                out_dev = %old_out_dev,
+                                error = %e,
+                                "reconcile: failed to restore gateway routing table"
+                            );
+                            report.errors += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Ensure per-device `rp_filter` (<= 2, not Strict 1) and `MASQUERADE`.
+        let dev_names: Vec<String> = st.devices.keys().cloned().collect();
+        for out_dev in dev_names {
+            match self.ops.read_rp_filter(&out_dev) {
+                Ok(1) => match self.ops.write_rp_filter(&out_dev, 2) {
+                    Ok(()) => {
+                        if let Some(d) = st.devices.get_mut(&out_dev)
+                            && d.saved_rp_filter.is_none()
+                        {
+                            d.saved_rp_filter = Some(1);
+                        }
+                        report.rp_filters_restored += 1;
+                    }
+                    Err(e) => {
+                        warn!(dev = %out_dev, error = %e, "reconcile: failed to restore rp_filter=2");
+                        report.errors += 1;
+                    }
+                },
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(dev = %out_dev, error = %e, "reconcile: failed to read rp_filter");
+                    report.errors += 1;
+                }
+            }
+
+            if let Some(pool_cidr) = self.pool_cidr {
+                match self.ops.ensure_nat_masquerade(pool_cidr, &out_dev) {
+                    Ok(true) => {
+                        if let Some(d) = st.devices.get_mut(&out_dev) {
+                            d.added_nat = true;
+                        }
+                        report.nat_rules_restored += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(
+                            dev = %out_dev,
+                            pool = %pool_cidr,
+                            error = %e,
+                            "reconcile: failed to ensure MASQUERADE rule"
+                        );
+                        report.errors += 1;
+                    }
+                }
+            }
+        }
+
+        // 4. Ensure per-session `FORWARD` rules and `ip rule pref 1010`.
+        let sessions: Vec<(Ipv4Addr, ActiveSessionState)> = st
+            .active_sessions
+            .iter()
+            .map(|(&ip, s)| (ip, s.clone()))
+            .collect();
+        for (client_ip, sess) in sessions {
+            let Some(out_dev) = st.gateways.get(&sess.gateway).map(|g| g.out_dev.clone()) else {
+                continue;
+            };
+            match self.ops.ensure_forward_rules(&sess.tun_dev, &out_dev) {
+                Ok(true) => {
+                    report.forward_rules_restored += 1;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(
+                        tun = %sess.tun_dev,
+                        out_dev = %out_dev,
+                        error = %e,
+                        "reconcile: failed to ensure FORWARD rules"
+                    );
+                    report.errors += 1;
+                }
+            }
+
+            let rule_present = match self.ops.has_session_rule(client_ip, sess.table_id) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    warn!(
+                        client = %client_ip,
+                        table_id = sess.table_id,
+                        error = %e,
+                        "reconcile: failed to inspect ip rules; attempting restore"
+                    );
+                    false
+                }
+            };
+            if !rule_present {
+                match self.ops.add_session_rule(client_ip, sess.table_id) {
+                    Ok(()) => {
+                        report.rules_restored += 1;
+                        info!(
+                            client = %client_ip,
+                            table_id = sess.table_id,
+                            "reconcile: restored missing gateway ip rule"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            client = %client_ip,
+                            table_id = sess.table_id,
+                            error = %e,
+                            "reconcile: failed to restore gateway ip rule"
+                        );
+                        report.errors += 1;
+                    }
+                }
+            }
+        }
+
+        report
+    }
+
     fn detach_session(
         &self,
         gateway: Ipv4Addr,
         client_ip: Ipv4Addr,
         tun_dev: &str,
-        out_dev: &str,
+        fallback_out_dev: &str,
         table_id: u32,
     ) {
         let mut st = self.state.lock().unwrap();
         st.active_sessions.remove(&client_ip);
+
+        // Use the gateway's current `out_dev` in case reconciliation migrated it
+        // to a different outgoing interface while the session was active.
+        let out_dev = st
+            .gateways
+            .get(&gateway)
+            .map(|g| g.out_dev.clone())
+            .unwrap_or_else(|| fallback_out_dev.to_string());
 
         if let Err(e) = self.ops.del_session_rule(client_ip, table_id) {
             warn!(
@@ -809,7 +1325,7 @@ impl<O: GatewayNetOps> GatewayManager<O> {
             );
         }
 
-        if let Err(e) = self.ops.remove_forward_rules(tun_dev, out_dev) {
+        if let Err(e) = self.ops.remove_forward_rules(tun_dev, &out_dev) {
             warn!(
                 tun = %tun_dev,
                 out_dev = %out_dev,
@@ -840,16 +1356,16 @@ impl<O: GatewayNetOps> GatewayManager<O> {
         }
 
         let mut cleanup_dev = None;
-        if let Some(dev_state) = st.devices.get_mut(out_dev) {
+        if let Some(dev_state) = st.devices.get_mut(&out_dev) {
             dev_state.refs = dev_state.refs.saturating_sub(1);
             if dev_state.refs == 0 {
-                cleanup_dev = st.devices.remove(out_dev);
+                cleanup_dev = st.devices.remove(&out_dev);
             }
         }
         if let Some(dev_state) = cleanup_dev {
             if dev_state.added_nat
                 && let Some(pool_cidr) = self.pool_cidr
-                && let Err(e) = self.ops.remove_nat_masquerade(pool_cidr, out_dev)
+                && let Err(e) = self.ops.remove_nat_masquerade(pool_cidr, &out_dev)
             {
                 warn!(
                     out_dev = %out_dev,
@@ -859,7 +1375,7 @@ impl<O: GatewayNetOps> GatewayManager<O> {
                 );
             }
             if let Some(orig) = dev_state.saved_rp_filter
-                && let Err(e) = self.ops.write_rp_filter(out_dev, orig)
+                && let Err(e) = self.ops.write_rp_filter(&out_dev, orig)
             {
                 warn!(
                     out_dev = %out_dev,
@@ -928,7 +1444,11 @@ impl ManagerState {
                 .map(|(&gw, v)| (gw, (v.table_id, v.refs)))
                 .collect(),
             used_tables: self.used_tables.clone(),
-            active_sessions: self.active_sessions.clone(),
+            active_sessions: self
+                .active_sessions
+                .iter()
+                .map(|(&ip, s)| (ip, (s.gateway, s.table_id)))
+                .collect(),
         }
     }
 }
@@ -1061,6 +1581,27 @@ impl GatewayNetOps for LinuxGatewayOps {
         Ok(())
     }
 
+    fn has_table_routes(
+        &self,
+        table_id: u32,
+        gateway: Ipv4Addr,
+        out_dev: &str,
+        on_link: bool,
+    ) -> anyhow::Result<bool> {
+        let tid = table_id.to_string();
+        let out = std::process::Command::new(Self::ip_bin())
+            .args(["-4", "route", "show", "table", &tid])
+            .output()
+            .with_context(|| format!("spawning {}", Self::ip_bin()))?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_table_has_gateway_routes(
+            &stdout, gateway, out_dev, on_link,
+        ))
+    }
+
     fn flush_table(&self, table_id: u32) -> anyhow::Result<()> {
         let tid = table_id.to_string();
         Self::run_cmd(Self::ip_bin(), &["-4", "route", "flush", "table", &tid])
@@ -1086,6 +1627,11 @@ impl GatewayNetOps for LinuxGatewayOps {
                 "-4", "rule", "add", "pref", &pref, "from", &src, "lookup", &tid,
             ],
         )
+    }
+
+    fn has_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<bool> {
+        let stdout = Self::run_cmd_stdout(Self::ip_bin(), &["-4", "rule", "show"])?;
+        Ok(parse_rules_has_session(&stdout, client_ip, table_id))
     }
 
     fn del_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<()> {
@@ -1212,6 +1758,72 @@ impl GatewayNetOps for LinuxGatewayOps {
             return Err(e);
         }
         Ok(())
+    }
+
+    fn ensure_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<bool> {
+        let ipt = Self::iptables_bin();
+        let mut added_any = false;
+
+        let out_exists = std::process::Command::new(ipt)
+            .args([
+                "-C", "FORWARD", "-i", tun_dev, "-o", out_dev, "-j", "ACCEPT",
+            ])
+            .output()
+            .with_context(|| format!("spawning {ipt}"))?
+            .status
+            .success();
+        if !out_exists {
+            Self::run_cmd(
+                ipt,
+                &[
+                    "-I", "FORWARD", "1", "-i", tun_dev, "-o", out_dev, "-j", "ACCEPT",
+                ],
+            )?;
+            added_any = true;
+        }
+
+        let ret_exists = std::process::Command::new(ipt)
+            .args([
+                "-C",
+                "FORWARD",
+                "-i",
+                out_dev,
+                "-o",
+                tun_dev,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ])
+            .output()
+            .with_context(|| format!("spawning {ipt}"))?
+            .status
+            .success();
+        if !ret_exists {
+            Self::run_cmd(
+                ipt,
+                &[
+                    "-I",
+                    "FORWARD",
+                    "1",
+                    "-i",
+                    out_dev,
+                    "-o",
+                    tun_dev,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "RELATED,ESTABLISHED",
+                    "-j",
+                    "ACCEPT",
+                ],
+            )?;
+            added_any = true;
+        }
+
+        Ok(added_any)
     }
 
     fn remove_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<()> {
@@ -1612,6 +2224,20 @@ mod tests {
             Ok(())
         }
 
+        fn has_table_routes(
+            &self,
+            table_id: u32,
+            gateway: Ipv4Addr,
+            out_dev: &str,
+            on_link: bool,
+        ) -> anyhow::Result<bool> {
+            let st = self.inner.lock().unwrap();
+            Ok(
+                st.installed_tables.get(&table_id)
+                    == Some(&(gateway, out_dev.to_string(), on_link)),
+            )
+        }
+
         fn flush_table(&self, table_id: u32) -> anyhow::Result<()> {
             let mut st = self.inner.lock().unwrap();
             st.installed_tables.remove(&table_id);
@@ -1627,6 +2253,11 @@ mod tests {
             st.installed_rules.insert((client_ip, table_id));
             st.ops_log.push(format!("add_rule:{client_ip}:{table_id}"));
             Ok(())
+        }
+
+        fn has_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<bool> {
+            let st = self.inner.lock().unwrap();
+            Ok(st.installed_rules.contains(&(client_ip, table_id)))
         }
 
         fn del_session_rule(&self, client_ip: Ipv4Addr, table_id: u32) -> anyhow::Result<()> {
@@ -1656,7 +2287,7 @@ mod tests {
         fn ensure_nat_masquerade(&self, pool_cidr: Ipv4Net, out_dev: &str) -> anyhow::Result<bool> {
             let mut st = self.inner.lock().unwrap();
             let key = (pool_cidr, out_dev.to_string());
-            if st.preexisting_nat.contains(&key) {
+            if st.preexisting_nat.contains(&key) || st.installed_nat.contains(&key) {
                 return Ok(false);
             }
             st.installed_nat.insert(key);
@@ -1680,6 +2311,20 @@ mod tests {
                 .insert((tun_dev.to_string(), out_dev.to_string()));
             st.ops_log.push(format!("add_fwd:{tun_dev}:{out_dev}"));
             Ok(())
+        }
+
+        fn ensure_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<bool> {
+            let mut st = self.inner.lock().unwrap();
+            if st.fail_on_add_forward {
+                bail!("injected ensure_forward_rules failure");
+            }
+            let key = (tun_dev.to_string(), out_dev.to_string());
+            if st.installed_forwards.contains(&key) {
+                return Ok(false);
+            }
+            st.installed_forwards.insert(key);
+            st.ops_log.push(format!("ensure_fwd:{tun_dev}:{out_dev}"));
+            Ok(true)
         }
 
         fn remove_forward_rules(&self, tun_dev: &str, out_dev: &str) -> anyhow::Result<()> {
@@ -2025,5 +2670,331 @@ mod tests {
             assert!(ms.installed_nat.is_empty());
             assert!(ms.installed_tables.is_empty());
         }
+    }
+
+    #[test]
+    fn parse_ip_route_and_rule_show_outputs() {
+        let gw = Ipv4Addr::new(10, 200, 0, 10);
+        let full_table = "\
+default via 10.200.0.10 dev zt0 onlink \n\
+10.200.0.10 dev zt0 scope link \n";
+        assert!(parse_table_has_gateway_routes(full_table, gw, "zt0", true));
+        assert!(parse_table_has_gateway_routes(full_table, gw, "zt0", false));
+        // Wrong outgoing device or empty table -> false.
+        assert!(!parse_table_has_gateway_routes(full_table, gw, "zt1", true));
+        assert!(!parse_table_has_gateway_routes("", gw, "zt0", true));
+        // Missing host link route when on_link=true -> false.
+        let default_only = "default via 10.200.0.10 dev zt0 onlink\n";
+        assert!(!parse_table_has_gateway_routes(
+            default_only,
+            gw,
+            "zt0",
+            true
+        ));
+        assert!(parse_table_has_gateway_routes(
+            default_only,
+            gw,
+            "zt0",
+            false
+        ));
+
+        let rules = "\
+0:\tfrom all lookup local\n\
+1010:\tfrom 10.240.0.78 lookup 2100\n\
+32766:\tfrom all lookup main\n\
+32767:\tfrom all lookup default\n";
+        assert!(parse_rules_has_session(
+            rules,
+            Ipv4Addr::new(10, 240, 0, 78),
+            2100
+        ));
+        assert!(!parse_rules_has_session(
+            rules,
+            Ipv4Addr::new(10, 240, 0, 78),
+            2101
+        ));
+        assert!(!parse_rules_has_session(
+            rules,
+            Ipv4Addr::new(10, 240, 0, 82),
+            2100
+        ));
+        // Also accept explicit /32 notation.
+        let rules_cidr = "1010:\tfrom 10.240.0.78/32 lookup 2100\n";
+        assert!(parse_rules_has_session(
+            rules_cidr,
+            Ipv4Addr::new(10, 240, 0, 78),
+            2100
+        ));
+    }
+
+    #[test]
+    fn reconcile_restores_wiped_routes_rules_rp_filter_nat_and_forward() {
+        let gw = Ipv4Addr::new(10, 200, 0, 10);
+        let client_ip = Ipv4Addr::new(10, 240, 0, 78);
+        let ops = MockNetOps::default()
+            .with_route(ResolvedGatewayRoute {
+                gateway: gw,
+                out_dev: "zt0".into(),
+                src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+                via: None,
+                is_local: false,
+            })
+            .with_rp_filter("all", 1)
+            .with_rp_filter("zt0", 1);
+
+        let mgr = Arc::new(GatewayManager::new(
+            "10.240.0.0/16".parse().unwrap(),
+            ops.clone(),
+        ));
+
+        // Idle reconcile is a pure no-op.
+        assert_eq!(mgr.reconcile_once(), ReconcileReport::default());
+
+        let route = mgr.resolve_and_validate(gw).unwrap();
+        let guard = mgr.attach_session(&route, client_ip, "masque0").unwrap();
+        assert_eq!(guard.table_id(), 2100);
+
+        // Healthy reconcile makes zero mutations.
+        assert_eq!(mgr.reconcile_once(), ReconcileReport::default());
+
+        // Simulate systemd-networkd + zerotier-one + firewall restart wiping
+        // external kernel state mid-session.
+        {
+            let mut ms = ops.inner.lock().unwrap();
+            ms.installed_tables.clear();
+            ms.installed_rules.clear();
+            ms.installed_nat.clear();
+            ms.installed_forwards.clear();
+            ms.rp_filters.insert("all".into(), 1);
+            ms.rp_filters.insert("zt0".into(), 1);
+        }
+
+        let report = mgr.reconcile_once();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                tables_restored: 1,
+                rules_restored: 1,
+                rp_filters_restored: 2,
+                nat_rules_restored: 1,
+                forward_rules_restored: 1,
+                out_dev_migrated: 0,
+                errors: 0,
+            }
+        );
+
+        // Verify everything is back in place and the next reconcile is a no-op.
+        {
+            let ms = ops.inner.lock().unwrap();
+            assert_eq!(ms.installed_tables[&2100], (gw, "zt0".into(), true));
+            assert!(ms.installed_rules.contains(&(client_ip, 2100)));
+            assert_eq!(ms.installed_nat.len(), 1);
+            assert!(
+                ms.installed_forwards
+                    .contains(&("masque0".into(), "zt0".into()))
+            );
+            assert_eq!(ms.rp_filters["all"], 2);
+            assert_eq!(ms.rp_filters["zt0"], 2);
+        }
+        assert_eq!(mgr.reconcile_once(), ReconcileReport::default());
+
+        // Clean teardown restores everything with zero leaks.
+        drop(guard);
+        let ms = ops.inner.lock().unwrap();
+        assert!(ms.installed_tables.is_empty());
+        assert!(ms.installed_rules.is_empty());
+        assert!(ms.installed_nat.is_empty());
+        assert!(ms.installed_forwards.is_empty());
+        assert_eq!(ms.rp_filters["all"], 1);
+        assert_eq!(ms.rp_filters["zt0"], 1);
+    }
+
+    #[test]
+    fn reconcile_migrates_gateway_when_out_dev_changes_and_teardown_cleans_new_dev() {
+        let gw = Ipv4Addr::new(10, 200, 0, 10);
+        let client_ip = Ipv4Addr::new(10, 240, 0, 78);
+        let ops = MockNetOps::default()
+            .with_route(ResolvedGatewayRoute {
+                gateway: gw,
+                out_dev: "zt0".into(),
+                src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+                via: None,
+                is_local: false,
+            })
+            .with_rp_filter("all", 1)
+            .with_rp_filter("zt0", 1)
+            .with_rp_filter("zt1", 1);
+
+        let mgr = Arc::new(GatewayManager::new(
+            "10.240.0.0/16".parse().unwrap(),
+            ops.clone(),
+        ));
+        let route = mgr.resolve_and_validate(gw).unwrap();
+        let guard = mgr.attach_session(&route, client_ip, "masque0").unwrap();
+
+        // Gateway's outgoing interface changes from zt0 -> zt1.
+        ops.inner.lock().unwrap().routes.insert(
+            gw,
+            ResolvedGatewayRoute {
+                gateway: gw,
+                out_dev: "zt1".into(),
+                src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+                via: None,
+                is_local: false,
+            },
+        );
+
+        let report = mgr.reconcile_once();
+        assert_eq!(report.out_dev_migrated, 1);
+        assert_eq!(report.tables_restored, 1);
+        assert_eq!(report.rp_filters_restored, 1);
+        assert_eq!(report.nat_rules_restored, 1);
+        assert_eq!(report.forward_rules_restored, 1);
+        assert_eq!(report.errors, 0);
+
+        {
+            let ms = ops.inner.lock().unwrap();
+            assert_eq!(ms.installed_tables[&2100], (gw, "zt1".into(), true));
+            assert_eq!(ms.rp_filters["zt0"], 1, "old zt0 rp_filter restored");
+            assert_eq!(ms.rp_filters["zt1"], 2, "new zt1 rp_filter lowered");
+            assert!(
+                !ms.installed_forwards
+                    .contains(&("masque0".into(), "zt0".into()))
+            );
+            assert!(
+                ms.installed_forwards
+                    .contains(&("masque0".into(), "zt1".into()))
+            );
+            assert!(
+                ms.installed_nat
+                    .contains(&("10.240.0.0/16".parse().unwrap(), "zt1".into()))
+            );
+            assert!(
+                !ms.installed_nat
+                    .contains(&("10.240.0.0/16".parse().unwrap(), "zt0".into()))
+            );
+        }
+
+        // Dropping guard must clean up zt1 (NOT stale zt0) with zero leaks.
+        drop(guard);
+        let ms = ops.inner.lock().unwrap();
+        assert!(ms.installed_tables.is_empty());
+        assert!(ms.installed_rules.is_empty());
+        assert!(ms.installed_nat.is_empty());
+        assert!(ms.installed_forwards.is_empty());
+        assert_eq!(ms.rp_filters["all"], 1);
+        assert_eq!(ms.rp_filters["zt1"], 1);
+    }
+
+    #[test]
+    fn reconcile_tolerates_transient_unreachable_gateway_and_heals_on_recovery() {
+        let gw = Ipv4Addr::new(10, 200, 0, 10);
+        let client_ip = Ipv4Addr::new(10, 240, 0, 78);
+        let ops = MockNetOps::default().with_route(ResolvedGatewayRoute {
+            gateway: gw,
+            out_dev: "zt0".into(),
+            src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+            via: None,
+            is_local: false,
+        });
+
+        let mgr = Arc::new(GatewayManager::new(
+            "10.240.0.0/16".parse().unwrap(),
+            ops.clone(),
+        ));
+        let route = mgr.resolve_and_validate(gw).unwrap();
+        let guard = mgr.attach_session(&route, client_ip, "masque0").unwrap();
+
+        // Simulate zt0 momentarily down: route disappears and table 2100 + rule wiped.
+        {
+            let mut ms = ops.inner.lock().unwrap();
+            ms.routes.remove(&gw);
+            ms.installed_tables.clear();
+            ms.installed_rules.clear();
+        }
+
+        let r1 = mgr.reconcile_once();
+        assert_eq!(r1.errors, 1);
+        assert_eq!(r1.tables_restored, 0);
+        // Session rule is still restored so as soon as table 2100 returns traffic flows.
+        assert_eq!(r1.rules_restored, 1);
+
+        // zt0 comes back up: next reconcile restores table 2100 cleanly.
+        ops.inner.lock().unwrap().routes.insert(
+            gw,
+            ResolvedGatewayRoute {
+                gateway: gw,
+                out_dev: "zt0".into(),
+                src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+                via: None,
+                is_local: false,
+            },
+        );
+
+        let r2 = mgr.reconcile_once();
+        assert_eq!(r2.errors, 0);
+        assert_eq!(r2.tables_restored, 1);
+        assert_eq!(r2.rules_restored, 0);
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn reconcile_loop_heals_and_never_resurrects_torn_down_session() {
+        let gw = Ipv4Addr::new(10, 200, 0, 10);
+        let client_ip = Ipv4Addr::new(10, 240, 0, 78);
+        let ops = MockNetOps::default().with_route(ResolvedGatewayRoute {
+            gateway: gw,
+            out_dev: "zt0".into(),
+            src_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
+            via: None,
+            is_local: false,
+        });
+
+        let mgr = Arc::new(GatewayManager::new(
+            "10.240.0.0/16".parse().unwrap(),
+            ops.clone(),
+        ));
+        let shutdown = crate::shutdown::Shutdown::new();
+        let handle = mgr.spawn_reconcile_loop(Duration::from_millis(20), shutdown.clone());
+
+        let route = mgr.resolve_and_validate(gw).unwrap();
+        let guard = mgr.attach_session(&route, client_ip, "masque0").unwrap();
+
+        // Wipe table and rule while loop is running; verify loop self-heals.
+        {
+            let mut ms = ops.inner.lock().unwrap();
+            ms.installed_tables.clear();
+            ms.installed_rules.clear();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let ms = ops.inner.lock().unwrap();
+            assert!(
+                ms.installed_tables.contains_key(&2100),
+                "reconcile loop must restore wiped table 2100"
+            );
+            assert!(
+                ms.installed_rules.contains(&(client_ip, 2100)),
+                "reconcile loop must restore wiped ip rule"
+            );
+        }
+
+        // Tear down session while loop keeps ticking -> must NEVER resurrect state.
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let ms = ops.inner.lock().unwrap();
+            assert!(ms.installed_tables.is_empty());
+            assert!(ms.installed_rules.is_empty());
+            assert!(ms.installed_nat.is_empty());
+            assert!(ms.installed_forwards.is_empty());
+        }
+
+        shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("reconcile loop should exit promptly on shutdown")
+            .expect("reconcile loop task should not panic");
     }
 }

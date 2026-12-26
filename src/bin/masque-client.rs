@@ -216,6 +216,11 @@ struct IpArgs {
     /// `<block base>+1`, i.e. the address just below the assigned one.
     #[arg(long, value_name = "IP")]
     ping: Option<Ipv4Addr>,
+
+    /// Optional IPv4 next-hop gateway to request via `x-masque-gateway`
+    /// (requires the server to allow it via `--allowed-gateways`).
+    #[arg(long, value_name = "IPV4")]
+    gateway: Option<Ipv4Addr>,
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +810,7 @@ async fn run_ip(common: &Common, args: IpArgs) -> anyhow::Result<()> {
     })
     .await?;
 
-    let result = ip_session(&mut proxy, common, args.ping).await;
+    let result = ip_session(&mut proxy, common, args.ping, args.gateway).await;
     proxy.close("masque-client done");
     result
 }
@@ -970,6 +975,7 @@ async fn ip_session(
     proxy: &mut Proxy,
     common: &Common,
     ping: Option<Ipv4Addr>,
+    gateway: Option<Ipv4Addr>,
 ) -> anyhow::Result<()> {
     let proxy_authority = authority(&server_name_or_host(common), proxy_port(common)?);
     let uri = format!("https://{proxy_authority}{MASQUE_IP_PATH}");
@@ -979,6 +985,13 @@ async fn ip_session(
     let mut req = request_for(uri, common)?;
     req.headers_mut()
         .insert("capsule-protocol", HeaderValue::from_static("?1"));
+    if let Some(gw) = gateway {
+        info(&format!("x-masque-gateway   {gw}"));
+        req.headers_mut().insert(
+            auto_server::gateway::GATEWAY_HEADER,
+            HeaderValue::from_str(&gw.to_string()).expect("valid ipv4 header value"),
+        );
+    }
     // The locally patched h3 accepts arbitrary `:protocol` tokens; upstream
     // h3 0.0.8 only knows connect-udp/webtransport.
     req.extensions_mut().insert(

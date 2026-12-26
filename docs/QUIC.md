@@ -652,6 +652,15 @@ For accepted gateway sessions on Linux, the server maintains a ref-counted polic
 rules plus Loose RPF (`rp_filter`), and cleans up all rules/tables/RPF changes automatically on
 session close and graceful shutdown.
 
+When `--allowed-gateways` is configured, a lightweight background reconciliation task also runs
+every 15 seconds while gateway sessions are active to idempotently re-verify and restore any
+missing policy tables, `ip rule pref 1010` entries, `rp_filter`, `MASQUERADE`, or `FORWARD` rules
+(re-resolving each gateway's current outgoing interface if e.g. `zerotier-one` or
+`systemd-networkd` restarts mid-session). On `systemd-networkd` hosts, adding a drop-in such as
+`/etc/systemd/networkd.conf.d/99-masque-preserve-rules.conf` with
+`ManageForeignRoutingPolicyRules=no` and `ManageForeignRoutes=no` under `[Network]` prevents
+`systemd-networkd` restarts from flushing foreign rules in the first place.
+
 ## Verification
 
 ```

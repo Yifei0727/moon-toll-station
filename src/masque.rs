@@ -404,6 +404,12 @@ impl MasqueServer {
                 LinuxGatewayManager::new(pool_cidr, LinuxGatewayOps)
                     .with_tun_name_template(self.config.tun_name.clone()),
             );
+            if !allowed_gateways.is_empty() {
+                mgr.spawn_reconcile_loop(
+                    crate::gateway::GATEWAY_RECONCILE_INTERVAL,
+                    shutdown.clone(),
+                );
+            }
             (pool, pool_cidr, mgr)
         };
         #[cfg(not(target_os = "linux"))]
